@@ -1,0 +1,36 @@
+[package]
+name = "tutti-ipc-shm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Cross-process shared memory: an anonymous region a parent creates and hands to a child, with a checked header and access only through atomics"
+license.workspace = true
+repository.workspace = true
+exclude.workspace = true
+keywords = ["shared-memory", "ipc", "memfd", "shm", "mmap"]
+readme = "README.md"
+categories = ["os", "concurrency"]
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+[[test]]
+name = "two_process"
+harness = false
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["fs", "shm"] }

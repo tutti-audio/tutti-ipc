@@ -1,0 +1,7 @@
+# release-plz opens a release PR that bumps the versions and changelogs of the
+# crates that changed, checks each bump with cargo-semver-checks, and publishes
+# the crates in dependency order once that PR merges.
+[workspace]
+changelog_update = true
+semver_check = true
+git_release_enable = true

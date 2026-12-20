@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# Equals the pinned development toolchain in `rust-toolchain.toml`.
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tutti-audio/tutti-ipc"
+# Tests and their helpers stay out of a published package.
+exclude = ["tests/", "**/tests.rs", "**/tests/", "benches/"]
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+
+# `cfg(loom)` (the loom models) and `cfg(docsrs)` (docs.rs) are set from outside the build.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(docsrs)'] }
+missing_docs = "warn"
+missing_debug_implementations = "deny"
+unreachable_pub = "deny"
+
+[workspace.lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+missing_safety_doc = "deny"
+# Every `unsafe` block states its contract in a `// SAFETY:` comment.
+undocumented_unsafe_blocks = "deny"
+
+[workspace.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "fs", "mm", "shm", "param"] }
+windows-sys = "0.61"
+thiserror = "2"
+loom = "0.7"
+
+tutti-ipc-shm = { version = "0.1.0", path = "crates/tutti-ipc-shm" }
+tutti-ipc-doorbell = { version = "0.1.0", path = "crates/tutti-ipc-doorbell" }
