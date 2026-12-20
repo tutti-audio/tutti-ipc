@@ -1,8 +1,7 @@
 # CLAUDE.md
 
-Rules for working in tutti-ipc. What an item does is in its rustdoc; the public API's names and
-their std precedents are in `ipc-api.md` of the owner's `tutti-audit` handoff (tutti-plugin folder);
-where it and the code differ, the code's rustdoc is the truth.
+Rules for working in tutti-ipc. What an item does, and the std item its name follows, is in its
+rustdoc.
 
 ## Owner's rules
 

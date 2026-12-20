@@ -21,10 +21,12 @@ impl fmt::Display for Seq {
     }
 }
 
-/// A request a [`Responder`](crate::Responder) took.
+/// What a [`Responder`](crate::Responder) took from the ring: the request's number, how many of its
+/// bytes were copied into the caller's buffer and how many requests were passed over. The bytes
+/// themselves are in the buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Request {
+pub struct Received {
     /// The request's sequence number: give it to [`Responder::reply`](crate::Responder::reply).
     pub seq: Seq,
     /// The bytes copied into the caller's buffer: the request's length, or the buffer's if shorter.
@@ -34,11 +36,11 @@ pub struct Request {
     pub skipped: u32,
 }
 
-/// What a [`Requester`](crate::Requester) has lost and discarded, since it was made or last
-/// restarted. All are counts, never reset on read.
+/// What a [`Requester`](crate::Requester) has lost and discarded since it was made. All are
+/// counts, never reset on read, and a [`restart`](crate::Requester::restart) does not reset them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct RequesterCounters {
+pub struct RequesterCounts {
     /// Replies that arrived after the `recv` that waited for them had given up, and were not asked
     /// for again; they went to no other request.
     pub late: u64,
@@ -50,12 +52,15 @@ pub struct RequesterCounters {
     /// Replies of an earlier epoch found in a slot and ignored: an old responder still running
     /// after a restart.
     pub stale: u64,
+    /// Requests the ring lost: a slot was reused for a new request while the request in it had
+    /// been neither answered nor passed over by the responder.
+    pub overwritten: u64,
 }
 
 /// What a [`Responder`](crate::Responder) has lost and discarded. Counts, never reset on read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct ResponderCounters {
+pub struct ResponderCounts {
     /// Requests passed over because a newer one was waiting.
     pub skipped: u64,
     /// Copies of a request thrown away because the slot was overwritten while it was read.

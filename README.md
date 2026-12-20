@@ -11,7 +11,7 @@ deadline, such as an audio callback talking to another process.
 
 | Crate | What it is |
 |---|---|
-| [`tutti-ipc-shm`](crates/tutti-ipc-shm) | `Region`: an anonymous region the parent creates and shares by handle inheritance (sealed `memfd`, an unlinked POSIX shm object, an unnamed pagefile section), a checked header, access through atomics and by-value copies. |
+| [`tutti-ipc-shm`](crates/tutti-ipc-shm) | `Region`: an anonymous region the parent creates and hands to a child by descriptor inheritance (Unix) or duplication into the child (Windows) (sealed `memfd`, an unlinked POSIX shm object, an unnamed pagefile section), a checked header, access through atomics and by-value copies. |
 | [`tutti-ipc-notify`](crates/tutti-ipc-notify) | `Notifier` and `Listener`: `notify` and `wait_timeout`/`wait_deadline` on a word of a region (futex, `os_sync_wait_on_address`, an event). A flag, not a queue, like `tutti-rt-notify`: two notifications before a wait are one wake. No allocation, no lock. |
 | [`tutti-ipc-exchange`](crates/tutti-ipc-exchange) | `Requester` and `Responder`: `send`, `try_recv`, `recv_timeout`, `recv_deadline` over a ring of slots with wrapping sequence numbers, late replies counted, a responder that moved on answered at once, and a restart epoch. |
 
@@ -31,10 +31,12 @@ match requester.recv_timeout(seq, Duration::from_millis(5), &mut reply) {
 }
 ```
 
-For two processes, make the `Requester` with `Requester::create`, give the child
-`requester.share_with(&mut command)?.to_string()` as an argument, and open the other end there with
-`Responder::open(arg.parse()?, layout)`.
+For two processes, make the `Requester` with `Requester::create`, call
+`requester.share_with(&mut command)?` before the spawn and `share.handles(&child)?` after it, send the
+child `handles.to_string()` (a line on its standard input, say), and open the other end there with
+`Responder::open(line.trim().parse()?, layout)`.
 
 ## Licence
 
-Licensed under either of MIT or Apache-2.0 at your option.
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.

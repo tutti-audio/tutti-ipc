@@ -1,7 +1,6 @@
-use std::process::Command;
 use std::time::{Duration, Instant};
 
-use tutti_ipc_shm::{Handle, SharedU32};
+use tutti_ipc_shm::{Handle, Share, SharedU32};
 
 use crate::error::{CreateError, OpenError, ShareError};
 use crate::protocol::{self, IDLE, Waited};
@@ -30,8 +29,8 @@ impl From<Waited> for WaitTimeoutResult {
 /// Makes a notification channel on `word`, a zeroed 32-bit word of a
 /// [`Region`](tutti_ipc_shm::Region), and returns its two ends, as [`std::sync::mpsc::channel`] does.
 ///
-/// The two ends are for two processes (or two threads): [`Notifier::share_with`] or
-/// [`Listener::share_with`] gives one of them to a child, which opens it with
+/// The two ends are for two processes (or two threads): [`Notifier::share`] or
+/// [`Listener::share`] gives one of them to a child, which opens it with
 /// [`Notifier::open`] or [`Listener::open`] over the same word of the region it opened. The word is
 /// set idle.
 ///
@@ -75,30 +74,29 @@ pub struct Notifier {
 
 impl Notifier {
     /// Opens the notifier a parent created over `word` (the same word of the same region), with the
-    /// [`Handle`] its [`share_with`](Notifier::share_with) returned. The word keeps the state the
+    /// [`Handle`] its [`share`](Notifier::share) gave (`None` where it gave none). The word keeps the state the
     /// parent left.
     ///
     /// # Errors
     ///
-    /// [`OpenError::Io`] on Windows when `handle` is empty or does not name an event.
-    pub fn open(word: SharedU32, handle: Handle) -> Result<Notifier, OpenError> {
+    /// [`OpenError::Io`] on Windows when `handle` is `None` or does not name an event.
+    pub fn open(word: SharedU32, handle: Option<Handle>) -> Result<Notifier, OpenError> {
         Ok(Notifier {
             word,
             os: Os::open(handle)?,
         })
     }
 
-    /// Arranges for the child that `command` spawns to inherit what this end needs besides its word,
-    /// and returns the [`Handle`] to give the child for [`Notifier::open`].
-    ///
-    /// Linux and macOS need nothing: the handle is [`Handle::EMPTY`]. Call it on every system, so the
-    /// code is the same. Windows: the event's handle is marked inheritable and stays so.
+    /// Returns what the child needs besides the word, to finish with [`Share::handle`] after the
+    /// spawn and send the number to the child for [`Notifier::open`]: `None` on Linux and macOS,
+    /// where the word is everything; on Windows the event, duplicated into the child's process so
+    /// that nothing is inherited.
     ///
     /// # Errors
     ///
-    /// [`ShareError::Io`] on Windows when the system refuses to mark the event inheritable.
-    pub fn share_with(&self, command: &mut Command) -> Result<Handle, ShareError> {
-        Ok(self.os.share_with(command)?)
+    /// [`ShareError::Io`] on Windows when the system refuses to duplicate the event.
+    pub fn share(&self) -> Result<Option<Share>, ShareError> {
+        Ok(self.os.share()?)
     }
 
     /// Notifies: wakes the listener, or makes its next wait return at once.
@@ -122,8 +120,8 @@ impl Notifier {
 /// - Linux: `futex(2)` on the word, without `FUTEX_PRIVATE_FLAG`.
 /// - macOS 15 and later: `os_sync_wait_on_address_with_timeout` and `os_sync_wake_by_address_any`
 ///   on the word, with `OS_SYNC_WAIT_ON_ADDRESS_SHARED`.
-/// - Windows: an auto-reset event, shared by handle inheritance (each end holds its own handle to
-///   it). A timeout is a whole number of milliseconds, rounded up, and a timed-out wait returns
+/// - Windows: an auto-reset event, duplicated into the child's process (each end holds its own
+///   handle to it). A timeout is a whole number of milliseconds, rounded up, and a timed-out wait returns
 ///   when the system timer next ticks (15.6 ms by default; less if the process raised the timer
 ///   resolution with `timeBeginPeriod`).
 ///
@@ -152,26 +150,26 @@ pub struct Listener {
 
 impl Listener {
     /// Opens the listener a parent created over `word` (the same word of the same region), with the
-    /// [`Handle`] its [`share_with`](Listener::share_with) returned. The word keeps the state the
+    /// [`Handle`] its [`share`](Listener::share) gave (`None` where it gave none). The word keeps the state the
     /// parent left.
     ///
     /// # Errors
     ///
-    /// [`OpenError::Io`] on Windows when `handle` is empty or does not name an event.
-    pub fn open(word: SharedU32, handle: Handle) -> Result<Listener, OpenError> {
+    /// [`OpenError::Io`] on Windows when `handle` is `None` or does not name an event.
+    pub fn open(word: SharedU32, handle: Option<Handle>) -> Result<Listener, OpenError> {
         Ok(Listener {
             word,
             os: Os::open(handle)?,
         })
     }
 
-    /// As [`Notifier::share_with`], for the listener's end.
+    /// As [`Notifier::share`], for the listener's end.
     ///
     /// # Errors
     ///
-    /// [`ShareError::Io`] on Windows when the system refuses to mark the event inheritable.
-    pub fn share_with(&self, command: &mut Command) -> Result<Handle, ShareError> {
-        Ok(self.os.share_with(command)?)
+    /// [`ShareError::Io`] on Windows when the system refuses to duplicate the event.
+    pub fn share(&self) -> Result<Option<Share>, ShareError> {
+        Ok(self.os.share()?)
     }
 
     /// Waits for a notification for at most `dur`, as
@@ -182,14 +180,11 @@ impl Listener {
     pub fn wait_timeout(&self, dur: Duration) -> WaitTimeoutResult {
         match Instant::now().checked_add(dur) {
             Some(deadline) => self.wait_deadline(deadline),
-            // A duration too long to be an instant: wait as long as the system allows, repeatedly.
-            None => loop {
-                let waited =
-                    protocol::wait(&self.os, &self.word, || Some(Duration::from_secs(1 << 20)));
-                if waited == Waited::Woken {
-                    return waited.into();
-                }
-            },
+            // A duration too long to be an instant: as long as the system allows, and the
+            // clock closure never reports the end, so the wait ends only by a notification.
+            None => {
+                protocol::wait(&self.os, &self.word, || Some(Duration::from_secs(1 << 20))).into()
+            }
         }
     }
 

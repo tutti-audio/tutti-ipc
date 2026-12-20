@@ -39,7 +39,7 @@ pub enum LayoutError {
 /// [`Responder::open`](crate::Responder::open) refuses a mismatch.
 ///
 /// The ring of `depth` slots lets `depth - 1` requests be outstanding before the oldest slot is
-/// reused; a reply whose slot was reused reads as [`Skipped`](crate::RecvTimeoutError::Skipped).
+/// reused; a reply whose slot was reused reads as [`Skipped`](crate::RecvReplyTimeoutError::Skipped).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Layout {
     request_len: usize,

@@ -4,11 +4,10 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::process::Command;
 use std::sync::atomic::AtomicU32;
 use std::time::Duration;
 
-use tutti_ipc_shm::Handle;
+use tutti_ipc_shm::{Handle, Share};
 
 use crate::protocol::Park;
 
@@ -21,12 +20,12 @@ impl Os {
         Ok(Os)
     }
 
-    pub(crate) fn open(_handle: Handle) -> io::Result<Os> {
+    pub(crate) fn open(_handle: Option<Handle>) -> io::Result<Os> {
         Ok(Os)
     }
 
-    pub(crate) fn share_with(&self, _command: &mut Command) -> io::Result<Handle> {
-        Ok(Handle::EMPTY)
+    pub(crate) fn share(&self) -> io::Result<Option<Share>> {
+        Ok(None)
     }
 
     pub(crate) fn try_clone(&self) -> io::Result<Os> {

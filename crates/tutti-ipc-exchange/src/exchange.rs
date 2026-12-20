@@ -1,29 +1,41 @@
 use std::fmt;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use tutti_ipc_notify::{self as notify, Listener, Notifier};
-use tutti_ipc_shm::{Handle, Region};
+use tutti_ipc_shm::{Handle, Region, Share as RegionShare};
 
 use crate::core::{self, Idle, Miss};
 use crate::error::{
-    CreateError, OpenError, ParseHandlesError, RecvTimeoutError, ReplyError, SendError, ShareError,
-    TryRecvError,
+    CreateError, OpenError, ParseHandlesError, RecvReplyTimeoutError, ReplyError, SendError,
+    ShareError, TryRecvReplyError,
 };
 use crate::layout::{Layout, REPLY_NOTIFY, REQUEST_NOTIFY};
 use crate::region_mem::RegionMem;
-use crate::types::{Request, RequesterCounters, ResponderCounters, Seq};
+use crate::types::{Received, RequesterCounts, ResponderCounts, Seq};
 
-/// What a child needs to open the exchange its parent made: the region, the listening end of the
-/// request channel and the notifying end of the reply channel, as the numbers of the handles it
-/// inherited. Displays as `region:request listener:reply notifier`; [`FromStr`]
-/// reads it back, so it travels as an argument or an environment variable.
+/// What a child needs to open the exchange its parent made: the numbers of the region, of the
+/// listening end of the request channel and of the notifying end of the reply channel in the
+/// child's own handle table. A notification end has no number on Linux and macOS (`None`; the word
+/// in the region is all it needs). Displays as `region:request listener:reply notifier`, `-` for
+/// none; [`FromStr`] reads it back, so it travels as a line of text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Handles {
     region: Handle,
-    request_listener: Handle,
-    reply_notifier: Handle,
+    request_listener: Option<Handle>,
+    reply_notifier: Option<Handle>,
+}
+
+fn show(handle: Option<Handle>) -> String {
+    handle.map_or_else(|| "-".to_owned(), |handle| handle.to_string())
+}
+
+fn read(text: &str) -> Result<Option<Handle>, std::num::ParseIntError> {
+    if text == "-" {
+        return Ok(None);
+    }
+    text.parse().map(Some)
 }
 
 impl fmt::Display for Handles {
@@ -31,7 +43,9 @@ impl fmt::Display for Handles {
         write!(
             f,
             "{}:{}:{}",
-            self.region, self.request_listener, self.reply_notifier
+            self.region,
+            show(self.request_listener),
+            show(self.reply_notifier)
         )
     }
 }
@@ -48,8 +62,41 @@ impl FromStr for Handles {
         };
         Ok(Handles {
             region: region.parse()?,
-            request_listener: request_listener.parse()?,
-            reply_notifier: reply_notifier.parse()?,
+            request_listener: read(request_listener)?,
+            reply_notifier: read(reply_notifier)?,
+        })
+    }
+}
+
+/// An exchange on its way to a child process: made by [`Requester::share_with`] before the spawn,
+/// finished by [`handles`](Share::handles) after it. See [`tutti_ipc_shm::Share`] for what each
+/// system does with it.
+#[must_use = "a Share has no effect until `handles` is called after the spawn"]
+#[derive(Debug)]
+pub struct Share {
+    region: RegionShare,
+    request_listener: Option<RegionShare>,
+    reply_notifier: Option<RegionShare>,
+}
+
+impl Share {
+    /// Gives the spawned `child` the exchange and returns the [`Handles`] to send it (as a line on
+    /// its standard input, say) for [`Responder::open`].
+    ///
+    /// # Errors
+    ///
+    /// [`ShareError`] when the system refuses to give the child a handle (Windows).
+    pub fn handles(self, child: &Child) -> Result<Handles, ShareError> {
+        let end = |share: Option<RegionShare>| {
+            share
+                .map(|share| share.handle(child))
+                .transpose()
+                .map_err(ShareError::from)
+        };
+        Ok(Handles {
+            region: self.region.handle(child)?,
+            request_listener: end(self.request_listener)?,
+            reply_notifier: end(self.reply_notifier)?,
         })
     }
 }
@@ -105,20 +152,20 @@ pub fn channel(layout: Layout) -> Result<(Requester, Responder), CreateError> {
 ///
 /// - the reply, if it is there: copied into the buffer, checked after the copy, and returned as the
 ///   number of bytes copied;
-/// - [`Skipped`](RecvTimeoutError::Skipped) at once, if the responder has already answered a later
+/// - [`Skipped`](RecvReplyTimeoutError::Skipped) at once, if the responder has already answered a later
 ///   request without answering this one, or the ring went round and overwrote the reply: waiting
 ///   would only run out the deadline;
-/// - [`Disconnected`](RecvTimeoutError::Disconnected) once the responder is dropped;
+/// - [`Disconnected`](RecvReplyTimeoutError::Disconnected) once the responder is dropped;
 /// - otherwise they wait for a reply until the deadline and return
-///   [`Timeout`](RecvTimeoutError::Timeout). That request is remembered: its reply, if it comes
-///   later, is counted in [`counters`](Requester::counters)`.late`, and goes to no other request.
+///   [`Timeout`](RecvReplyTimeoutError::Timeout). That request is remembered: its reply, if it comes
+///   later, is counted in [`counts`](Requester::counts)`.late`, and goes to no other request.
 ///
 /// A deadline of "now" ([`try_recv`](Requester::try_recv), or `recv_deadline` with an instant
 /// already past) takes whatever is there and never waits or enters the kernel. There is no mode:
 /// a lockstep caller asks for the reply it just sent with a deadline a little before the next block;
 /// a pipelined one sends block `n` and collects block `n - k` with "now".
 ///
-/// A killed responder sets no flag: its requester sees [`Timeout`](RecvTimeoutError::Timeout)
+/// A killed responder sets no flag: its requester sees [`Timeout`](RecvReplyTimeoutError::Timeout)
 /// until the deadline of every wait. Whether it is alive is for the caller to find out (the child
 /// handle that spawned it).
 ///
@@ -164,41 +211,48 @@ impl Requester {
         })
     }
 
-    /// Arranges for the child that `command` spawns to inherit the exchange, and returns the
-    /// [`Handles`] to give the child (as an argument or a variable) for [`Responder::open`].
-    ///
-    /// See [`Region::share_with`] for what the child inherits and for how long.
+    /// Arranges for the child that `command` spawns to receive the exchange, and returns the
+    /// [`Share`] to finish after the spawn: [`Share::handles`] gives the [`Handles`] to send the
+    /// child for [`Responder::open`].
     ///
     /// # Errors
     ///
-    /// [`ShareError`] when the system refuses to make a handle inheritable.
-    pub fn share_with(&self, command: &mut Command) -> Result<Handles, ShareError> {
+    /// [`ShareError`] when the system refuses, or [`ShareError::NotShareable`] for a requester made
+    /// by [`channel`], whose responder is in this process.
+    pub fn share_with(&self, command: &mut Command) -> Result<Share, ShareError> {
         let Some(child) = &self.child else {
             return Err(ShareError::NotShareable);
         };
-        Ok(Handles {
+        Ok(Share {
             region: self.core.mem().region().share_with(command)?,
-            request_listener: child.request_listener.share_with(command)?,
-            reply_notifier: child.reply_notifier.share_with(command)?,
+            request_listener: child.request_listener.share()?,
+            reply_notifier: child.reply_notifier.share()?,
         })
     }
 
     /// Starts a new epoch, for a replacement of the responder: call it before the replacement
     /// opens the exchange.
     ///
-    /// Requests in flight are forgotten and sequence numbers start again from 1. The old
-    /// responder, if it is still running, finds its [`recv`](Responder::recv_deadline) end with
+    /// Requests in flight are forgotten and sequence numbers start again from 1; the
+    /// [counts](Requester::counts) are kept. The old responder, if it is still running, finds its
+    /// [`recv`](Responder::recv_deadline) end with
     /// [`Disconnected`](std::sync::mpsc::RecvTimeoutError::Disconnected) and its
     /// [`reply`](Responder::reply) refused as [`Superseded`](ReplyError::Superseded); a reply it
     /// wrote before it noticed carries the old epoch and is ignored (and counted as
-    /// [`stale`](RequesterCounters::stale)), even if its number is one the new epoch has reused.
+    /// [`stale`](RequesterCounts::stale)), even if its number is one the new epoch has reused.
+    ///
+    /// A reply is written under a claim of its slot, so an old responder and a new one never write
+    /// the same slot at once: the second to claim is refused ([`ReplyError::Busy`]). A restart
+    /// frees a slot an old responder left claimed. Stop the old responder first (kill its process)
+    /// when you can: one that is stopped inside a reply write and resumed after the restart can
+    /// still write into a slot the restart freed.
     pub fn restart(&mut self) {
         self.core.restart();
     }
 
     /// Publishes `request` (at most [`Layout::request_len`] bytes) and notifies the responder. Never
     /// waits. If the ring is full the oldest slot is reused: the reply to the request that was in
-    /// it reads as [`Skipped`](RecvTimeoutError::Skipped).
+    /// it reads as [`Skipped`](RecvReplyTimeoutError::Skipped).
     ///
     /// # Errors
     ///
@@ -213,13 +267,13 @@ impl Requester {
     ///
     /// # Errors
     ///
-    /// [`TryRecvError::Empty`] if it is not there yet, [`TryRecvError::Skipped`] if it will not
-    /// come, [`TryRecvError::Disconnected`] if the responder was dropped.
-    pub fn try_recv(&mut self, seq: Seq, buf: &mut [u8]) -> Result<usize, TryRecvError> {
+    /// [`TryRecvReplyError::Empty`] if it is not there yet, [`TryRecvReplyError::Skipped`] if it will not
+    /// come, [`TryRecvReplyError::Disconnected`] if the responder was dropped.
+    pub fn try_recv(&mut self, seq: Seq, buf: &mut [u8]) -> Result<usize, TryRecvReplyError> {
         self.core.try_recv(seq, buf).map_err(|miss| match miss {
-            Miss::NotYet => TryRecvError::Empty,
-            Miss::Skipped => TryRecvError::Skipped,
-            Miss::Disconnected => TryRecvError::Disconnected,
+            Miss::NotYet => TryRecvReplyError::Empty,
+            Miss::Skipped => TryRecvReplyError::Skipped,
+            Miss::Disconnected => TryRecvReplyError::Disconnected,
         })
     }
 
@@ -227,13 +281,13 @@ impl Requester {
     ///
     /// # Errors
     ///
-    /// [`RecvTimeoutError`].
+    /// [`RecvReplyTimeoutError`].
     pub fn recv_timeout(
         &mut self,
         seq: Seq,
         timeout: Duration,
         buf: &mut [u8],
-    ) -> Result<usize, RecvTimeoutError> {
+    ) -> Result<usize, RecvReplyTimeoutError> {
         self.recv_deadline(seq, deadline_in(timeout), buf)
     }
 
@@ -242,33 +296,33 @@ impl Requester {
     ///
     /// # Errors
     ///
-    /// [`RecvTimeoutError`].
+    /// [`RecvReplyTimeoutError`].
     pub fn recv_deadline(
         &mut self,
         seq: Seq,
         deadline: Instant,
         buf: &mut [u8],
-    ) -> Result<usize, RecvTimeoutError> {
+    ) -> Result<usize, RecvReplyTimeoutError> {
         self.core
             .recv_deadline(seq, deadline, buf)
             .map_err(|miss| match miss {
-                Miss::NotYet => RecvTimeoutError::Timeout,
-                Miss::Skipped => RecvTimeoutError::Skipped,
-                Miss::Disconnected => RecvTimeoutError::Disconnected,
+                Miss::NotYet => RecvReplyTimeoutError::Timeout,
+                Miss::Skipped => RecvReplyTimeoutError::Skipped,
+                Miss::Disconnected => RecvReplyTimeoutError::Disconnected,
             })
     }
 
     /// Returns what this requester has lost and discarded.
     #[must_use]
-    pub fn counters(&self) -> RequesterCounters {
-        self.core.counters()
+    pub fn counts(&self) -> RequesterCounts {
+        self.core.counts()
     }
 }
 
 /// The answering end: takes requests and replies to them.
 ///
 /// A responder takes the newest request that has arrived and passes over older ones (counted in
-/// [`Request::skipped`] and [`counters`](Responder::counters)): an answer to a request the
+/// [`Received::skipped`] and [`counts`](Responder::counts)): an answer to a request the
 /// requester has stopped waiting for is wasted work. Its errors are std's: a receive that finds
 /// nothing is [`Empty`](std::sync::mpsc::TryRecvError::Empty) or
 /// [`Timeout`](std::sync::mpsc::RecvTimeoutError::Timeout), and one whose requester was dropped
@@ -311,7 +365,7 @@ impl Responder {
     ///
     /// [`TryRecvError::Empty`](std::sync::mpsc::TryRecvError::Empty) if there is none,
     /// `Disconnected` if the requester was dropped or a restart superseded this responder.
-    pub fn try_recv(&mut self, buf: &mut [u8]) -> Result<Request, std::sync::mpsc::TryRecvError> {
+    pub fn try_recv(&mut self, buf: &mut [u8]) -> Result<Received, std::sync::mpsc::TryRecvError> {
         self.core.try_recv(buf).map_err(|idle| match idle {
             Idle::NotYet => std::sync::mpsc::TryRecvError::Empty,
             Idle::Disconnected => std::sync::mpsc::TryRecvError::Disconnected,
@@ -327,7 +381,7 @@ impl Responder {
         &mut self,
         timeout: Duration,
         buf: &mut [u8],
-    ) -> Result<Request, std::sync::mpsc::RecvTimeoutError> {
+    ) -> Result<Received, std::sync::mpsc::RecvTimeoutError> {
         self.recv_deadline(deadline_in(timeout), buf)
     }
 
@@ -340,7 +394,7 @@ impl Responder {
         &mut self,
         deadline: Instant,
         buf: &mut [u8],
-    ) -> Result<Request, std::sync::mpsc::RecvTimeoutError> {
+    ) -> Result<Received, std::sync::mpsc::RecvTimeoutError> {
         self.core
             .recv_deadline(deadline, buf)
             .map_err(|idle| match idle {
@@ -362,7 +416,7 @@ impl Responder {
 
     /// Returns what this responder has passed over and discarded.
     #[must_use]
-    pub fn counters(&self) -> ResponderCounters {
-        self.core.counters()
+    pub fn counts(&self) -> ResponderCounts {
+        self.core.counts()
     }
 }

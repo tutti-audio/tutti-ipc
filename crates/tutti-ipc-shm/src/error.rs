@@ -62,8 +62,8 @@ pub enum OpenError {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ShareError {
-    /// The operating system refused to mark the handle inheritable.
-    #[error("making the shared memory handle inheritable failed")]
+    /// The operating system refused to share the object with the child.
+    #[error("sharing the object with the child failed")]
     Io(#[from] io::Error),
 }
 
@@ -80,6 +80,12 @@ pub enum RangeError {
         len: usize,
         /// The region's payload length.
         region: usize,
+    },
+    /// A copy's length is not a whole number of 8-byte words.
+    #[error("a copy of {len} bytes is not a whole number of 8-byte words")]
+    NotWords {
+        /// The length of the copy.
+        len: usize,
     },
     /// The cell at `offset` is not aligned to its size.
     #[error("offset {offset} is not aligned to {align} bytes")]

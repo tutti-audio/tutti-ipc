@@ -76,26 +76,49 @@ impl Mem for RegionMem {
     }
 
     fn read(&self, part: Part, buf: &mut [u8]) {
-        let (offset, room) = match part {
-            Part::Request(slot) => (self.layout.request_payload(slot), self.layout.request_len()),
-            Part::Reply(slot) => (self.layout.reply_payload(slot), self.layout.reply_len()),
-        };
+        let (offset, room) = self.area(part);
         debug_assert!(buf.len() <= room);
-        // In range: the layout was checked against the region's length when this was built.
+        // Whole words only, as the region copies them: the last word is read into a local word and
+        // trimmed. In range: the layout was checked against the region's length, and an area is a
+        // whole number of words long.
+        let whole = buf.len() & !7;
         self.region
-            .read(offset, buf)
+            .read(offset, &mut buf[..whole])
             .expect("the payload is inside the region the layout was checked against");
+        if whole < buf.len() {
+            let mut tail = [0; 8];
+            self.region
+                .read(offset + whole, &mut tail)
+                .expect("the payload's last word is inside its area");
+            let rest = buf.len() - whole;
+            buf[whole..].copy_from_slice(&tail[..rest]);
+        }
     }
 
     fn write(&self, part: Part, data: &[u8]) {
-        let (offset, room) = match part {
+        let (offset, room) = self.area(part);
+        debug_assert!(data.len() <= room);
+        let whole = data.len() & !7;
+        self.region
+            .write(offset, &data[..whole])
+            .expect("the payload is inside the region the layout was checked against");
+        if whole < data.len() {
+            let mut tail = [0; 8];
+            tail[..data.len() - whole].copy_from_slice(&data[whole..]);
+            self.region
+                .write(offset + whole, &tail)
+                .expect("the payload's last word is inside its area");
+        }
+    }
+}
+
+impl RegionMem {
+    /// The offset and longest length of a payload area.
+    fn area(&self, part: Part) -> (usize, usize) {
+        match part {
             Part::Request(slot) => (self.layout.request_payload(slot), self.layout.request_len()),
             Part::Reply(slot) => (self.layout.reply_payload(slot), self.layout.reply_len()),
-        };
-        debug_assert!(data.len() <= room);
-        self.region
-            .write(offset, data)
-            .expect("the payload is inside the region the layout was checked against");
+        }
     }
 }
 

@@ -6,4 +6,7 @@ late replies counted, a responder that moved on answered at once, and a restart 
 
 See the [crate docs](https://docs.rs/tutti-ipc-exchange). Part of [tutti-ipc](../..).
 
-Licensed under MIT OR Apache-2.0.
+## Licence
+
+Licensed under either of [Apache License, Version 2.0](../../LICENSE-APACHE) or
+[MIT license](../../LICENSE-MIT) at your option.

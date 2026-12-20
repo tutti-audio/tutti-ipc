@@ -1,12 +1,12 @@
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tutti_ipc_exchange::{
-    Handles, Layout, OpenError, RecvTimeoutError, ReplyError, Requester, Responder, TryRecvError,
-    channel,
-};
+#[cfg(unix)]
+use tutti_ipc_exchange::{Handles, OpenError, Requester, Responder};
+use tutti_ipc_exchange::{Layout, RecvReplyTimeoutError, ReplyError, TryRecvReplyError, channel};
 
 /// A wait that must end because of an event gets this long: a hang guard, never a measure.
 const GUARD: Duration = Duration::from_secs(60);
@@ -49,7 +49,7 @@ fn lockstep_round_trips_keep_every_byte_and_every_number() {
         let n = requester.recv_timeout(seq, GUARD, &mut reply).unwrap();
         assert_eq!(&reply[..n], answer(&request).as_slice(), "round {i}");
     }
-    assert_eq!(requester.counters(), Default::default());
+    assert_eq!(requester.counts(), Default::default());
     drop(requester);
     assert_eq!(server.join().unwrap(), 100_000);
 }
@@ -77,7 +77,7 @@ fn pipelined_replies_are_collected_by_number_in_any_order() {
             match requester.recv_timeout(seq, GUARD, &mut reply) {
                 Ok(n) => assert_eq!(&reply[..n], answer(&request).as_slice()),
                 // The responder took a newer request first and passed this one over.
-                Err(RecvTimeoutError::Skipped) => {}
+                Err(RecvReplyTimeoutError::Skipped) => {}
                 Err(other) => panic!("{other:?}"),
             }
         }
@@ -96,7 +96,7 @@ fn a_reply_past_the_asked_one_is_answered_at_once() {
         let request = responder.recv_timeout(GUARD, &mut buf).unwrap();
         assert_eq!(request.skipped, 2);
         responder.reply(request.seq, &[42]).unwrap();
-        assert_eq!(responder.counters().skipped, 2);
+        assert_eq!(responder.counts().skipped, 2);
         responder
     });
     let first = requester.send(&[1]).unwrap();
@@ -109,13 +109,28 @@ fn a_reply_past_the_asked_one_is_answered_at_once() {
     // The deadline is a minute away; the answer is "the responder moved on".
     assert_eq!(
         requester.recv_timeout(first, GUARD, &mut buf),
-        Err(RecvTimeoutError::Skipped)
+        Err(RecvReplyTimeoutError::Skipped)
     );
     assert_eq!(
         requester.try_recv(second, &mut buf),
-        Err(TryRecvError::Skipped)
+        Err(TryRecvReplyError::Skipped)
     );
     drop(server.join().unwrap());
+}
+
+#[test]
+fn a_second_reply_to_a_request_is_refused_and_the_first_stays_whole() {
+    let (mut requester, mut responder) = channel(layout()).unwrap();
+    let seq = requester.send(b"ping").unwrap();
+    let mut buf = [0; 32];
+    let request = responder.recv_timeout(GUARD, &mut buf).unwrap();
+    responder.reply(request.seq, b"first!").unwrap();
+    assert_eq!(
+        responder.reply(request.seq, b"second"),
+        Err(ReplyError::AlreadyReplied)
+    );
+    assert_eq!(requester.recv_timeout(seq, GUARD, &mut buf), Ok(6));
+    assert_eq!(&buf[..6], b"first!");
 }
 
 #[test]
@@ -126,7 +141,7 @@ fn a_dropped_peer_ends_a_wait_in_progress() {
     let mut buf = [0; 32];
     assert_eq!(
         requester.recv_timeout(seq, GUARD, &mut buf),
-        Err(RecvTimeoutError::Disconnected)
+        Err(RecvReplyTimeoutError::Disconnected)
     );
     dropper.join().unwrap();
 
@@ -144,14 +159,14 @@ fn a_deadline_of_now_never_waits_and_a_past_one_the_same() {
     let (mut requester, mut responder) = channel(layout()).unwrap();
     let seq = requester.send(&[1]).unwrap();
     let mut buf = [0; 32];
-    assert_eq!(requester.try_recv(seq, &mut buf), Err(TryRecvError::Empty));
+    assert_eq!(requester.try_recv(seq, &mut buf), Err(TryRecvReplyError::Empty));
     assert_eq!(
         requester.recv_deadline(seq, Instant::now(), &mut buf),
-        Err(RecvTimeoutError::Timeout)
+        Err(RecvReplyTimeoutError::Timeout)
     );
     assert_eq!(
         requester.recv_timeout(seq, Duration::ZERO, &mut buf),
-        Err(RecvTimeoutError::Timeout)
+        Err(RecvReplyTimeoutError::Timeout)
     );
     assert_eq!(responder.try_recv(&mut buf).map(|r| r.seq), Ok(seq));
     assert_eq!(
@@ -166,13 +181,25 @@ fn a_deadline_of_now_never_waits_and_a_past_one_the_same() {
     );
 }
 
+/// Unix: a descriptor number inherited by a child is the same number here, so the handles for a
+/// child that has already exited open the exchange in this process too.
+#[cfg(unix)]
+fn handles_of(requester: &Requester) -> Handles {
+    let mut command = Command::new("true");
+    let share = requester.share_with(&mut command).unwrap();
+    let mut child = command.spawn().unwrap();
+    let handles = share.handles(&child).unwrap();
+    child.wait().unwrap();
+    handles
+}
+
+#[cfg(unix)]
 fn open_in_this_process(requester: &Requester, layout: Layout) -> Result<Responder, OpenError> {
-    // The handle numbers a child would inherit are valid here too.
-    let handles = requester.share_with(&mut Command::new("unused")).unwrap();
-    let text = handles.to_string();
+    let text = handles_of(requester).to_string();
     Responder::open(text.parse::<Handles>().unwrap(), layout)
 }
 
+#[cfg(unix)]
 #[test]
 fn a_responder_opens_what_the_requester_shared_and_refuses_another_layout() {
     let mut requester = Requester::create(layout()).unwrap();
@@ -201,6 +228,7 @@ fn a_responder_opens_what_the_requester_shared_and_refuses_another_layout() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_restart_supersedes_the_old_responder_and_the_new_one_starts_at_one() {
     let mut requester = Requester::create(layout()).unwrap();
@@ -231,12 +259,14 @@ fn a_restart_supersedes_the_old_responder_and_the_new_one_starts_at_one() {
     assert!(requester.try_recv(third, &mut buf).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn handles_read_back_from_their_text() {
     let requester = Requester::create(layout()).unwrap();
-    let handles = requester.share_with(&mut Command::new("unused")).unwrap();
+    let handles = handles_of(&requester);
     let text = handles.to_string();
     assert_eq!(text.split(':').count(), 3);
+    assert_eq!(text.parse::<Handles>().unwrap().to_string(), text);
     assert_eq!(text.parse::<Handles>().unwrap(), handles);
     assert!("1:2".parse::<Handles>().is_err());
     assert!("1:2:3:4".parse::<Handles>().is_err());

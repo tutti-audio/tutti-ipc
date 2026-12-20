@@ -3,16 +3,17 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::ptr;
+use std::sync::Arc;
 
 use rustix::fs::{fstat, ftruncate};
 use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_getfd, fcntl_setfd};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
-/// The owned descriptor of the memory object.
-#[derive(Debug)]
-pub(crate) struct Object(OwnedFd);
+/// The owned descriptor of the memory object; a clone keeps it open.
+#[derive(Clone, Debug)]
+pub(crate) struct Object(pub(crate) Arc<OwnedFd>);
 
 /// Why an inherited descriptor is not a usable object.
 #[derive(Debug)]
@@ -100,7 +101,7 @@ pub(crate) fn create_object(size: usize) -> io::Result<(Object, Mapping)> {
     ftruncate(&fd, size as u64)?;
     seal(&fd)?;
     let mapping = Mapping::new(fd.as_fd(), size)?;
-    Ok((Object(fd), mapping))
+    Ok((Object(Arc::new(fd)), mapping))
 }
 
 #[cfg(target_os = "linux")]
@@ -172,11 +173,14 @@ pub(crate) fn open_object(raw: u64) -> Result<(Object, Mapping), ObjectError> {
     let fd = fcntl_dupfd_cloexec(borrowed, 3)?;
     // The inherited number is not needed again: keep it from leaking into this process's own children.
     fcntl_setfd(borrowed, FdFlags::CLOEXEC)?;
+    // Seals first: a holder of an unsealed object could shrink it between the size and the seal
+    // check, and the mapping would then be longer than the object. Once the seals are there the
+    // size cannot change, so the size read after them is the size for good.
+    check_sealed(&fd)?;
     let size = fstat(&fd)?.st_size;
     let size = usize::try_from(size).map_err(|_| ObjectError::BadHandle(raw))?;
-    check_sealed(&fd)?;
     let mapping = Mapping::new(fd.as_fd(), size)?;
-    Ok((Object(fd), mapping))
+    Ok((Object(Arc::new(fd)), mapping))
 }
 
 #[cfg(target_os = "linux")]
@@ -195,19 +199,76 @@ fn check_sealed(_fd: &OwnedFd) -> Result<(), ObjectError> {
     Ok(())
 }
 
+/// An object on its way to a child: the descriptor stays open while this lives.
+#[derive(Debug)]
+pub(crate) struct Share(Object);
+
+impl Share {
+    /// The descriptor number the child holds: the same as here.
+    pub(crate) fn handle(self, _child: &Child) -> io::Result<u64> {
+        Ok(self.0.0.as_raw_fd() as u64)
+    }
+}
+
 /// Makes the child `command` spawns inherit the object's descriptor, at the same number.
-pub(crate) fn share_with(object: &Object, command: &mut Command) -> io::Result<u64> {
-    let raw = object.0.as_raw_fd();
+pub(crate) fn share_with(object: &Object, command: &mut Command) -> io::Result<Share> {
+    // The closure owns a clone of the object, so the descriptor stays open (and its number stays
+    // taken) for as long as the `Command` holds the closure.
+    let kept = object.clone();
     // SAFETY: the closure runs in the forked child before `exec` and calls only `fcntl`, which is
-    // async-signal-safe; it allocates nothing and takes no lock. The descriptor stays open in the
-    // parent for the life of the `Region`, which the caller keeps alive until the spawn returns.
+    // async-signal-safe; it allocates nothing and takes no lock. `kept` keeps the descriptor open
+    // in the parent, and the child inherited it across `fork`.
     unsafe {
         command.pre_exec(move || {
-            // SAFETY: `raw` is open in the child (inherited across `fork`).
-            let fd = BorrowedFd::borrow_raw(raw);
+            // SAFETY: the descriptor is open in the child (inherited across `fork`).
+            let fd = BorrowedFd::borrow_raw(kept.0.as_raw_fd());
             fcntl_setfd(fd, FdFlags::empty())?;
             Ok(())
         });
     }
-    Ok(raw as u64)
+    Ok(Share(object.clone()))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::os::fd::AsRawFd;
+
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
+
+    use super::*;
+
+    fn memfd(len: u64, seals: SealFlags) -> OwnedFd {
+        let fd = memfd_create(
+            "tutti-ipc-test",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )
+        .unwrap();
+        ftruncate(&fd, len).unwrap();
+        if !seals.is_empty() {
+            fcntl_add_seals(&fd, seals).unwrap();
+        }
+        fd
+    }
+
+    #[test]
+    fn an_object_that_can_still_shrink_is_refused() {
+        for seals in [SealFlags::empty(), SealFlags::SHRINK, SealFlags::GROW] {
+            let fd = memfd(4096, seals);
+            assert!(
+                matches!(
+                    open_object(fd.as_raw_fd() as u64),
+                    Err(ObjectError::NotSealed)
+                ),
+                "{seals:?}"
+            );
+        }
+        let fd = memfd(4096, SealFlags::SHRINK | SealFlags::GROW);
+        assert!(open_object(fd.as_raw_fd() as u64).is_ok());
+    }
+
+    #[test]
+    fn a_regular_file_is_not_an_object() {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        assert!(open_object(file.as_raw_fd() as u64).is_err());
+    }
 }

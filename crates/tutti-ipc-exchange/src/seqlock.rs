@@ -39,6 +39,31 @@ pub(crate) fn write_begin(word: &AtomicU64) {
     fence(Ordering::Release);
 }
 
+/// Claims the block for one writer: marks it busy only if the word still holds `expected`, the
+/// stamp the writer read before deciding to write. Returns `false` if it changed (another writer
+/// got there first), and nothing is written then. A claimed block is released by [`write_end`] or,
+/// if the writer changes its mind before storing any data, [`write_release`].
+///
+/// This is the one-writer rule made checkable: two writers cannot both hold the claim, so the data
+/// words are only ever stored by one of them between a claim and its publish.
+#[inline]
+pub(crate) fn write_claim(word: &AtomicU64, expected: u64) -> bool {
+    let claimed = word
+        .compare_exchange(expected, BUSY, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok();
+    if claimed {
+        fence(Ordering::Release);
+    }
+    claimed
+}
+
+/// Gives a claimed block back unchanged: no data was stored since [`write_claim`], so the stamp
+/// `previous` it held is still true of the data.
+#[inline]
+pub(crate) fn write_release(word: &AtomicU64, previous: u64) {
+    word.store(previous, Ordering::Release);
+}
+
 /// Publishes `stamp` with every data store made since [`write_begin`].
 #[inline]
 pub(crate) fn write_end(word: &AtomicU64, stamp: u64) {

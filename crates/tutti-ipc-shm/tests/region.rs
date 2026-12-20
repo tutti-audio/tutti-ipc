@@ -1,6 +1,5 @@
 //! A region in one process: header checks, ranges, cells and copies.
 
-use std::process::Command;
 use std::sync::atomic::Ordering;
 
 use tutti_ipc_shm::{Format, Handle, OpenError, RangeError, Region};
@@ -13,7 +12,16 @@ const FORMAT: Format = Format {
 
 /// A handle for this process's own region: what a child would be given, valid here too.
 fn own_handle(region: &Region) -> Handle {
-    region.share_with(&mut Command::new("unused")).unwrap()
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsFd, AsRawFd};
+        Handle::new(region.as_fd().as_raw_fd() as u64)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        Handle::new(region.as_handle().as_raw_handle() as usize as u64)
+    }
 }
 
 #[test]
@@ -39,10 +47,10 @@ fn an_opened_region_is_the_same_memory() {
         child.atomic_u64(16).unwrap().load(Ordering::Acquire),
         0x0102_0304_0506_0708
     );
-    child.write(3, b"hello").unwrap();
-    let mut got = [0; 5];
-    parent.read(3, &mut got).unwrap();
-    assert_eq!(&got, b"hello");
+    child.write(8, b"hello!!!").unwrap();
+    let mut got = [0; 8];
+    parent.read(8, &mut got).unwrap();
+    assert_eq!(&got, b"hello!!!");
 }
 
 #[test]
@@ -79,10 +87,6 @@ fn the_header_is_checked_in_order_magic_version_layout() {
 #[test]
 fn a_handle_that_names_nothing_is_refused() {
     assert!(matches!(
-        Region::open(Handle::EMPTY, &FORMAT),
-        Err(OpenError::BadHandle(_))
-    ));
-    assert!(matches!(
         Region::open(Handle::new(u64::from(u32::MAX) + 1), &FORMAT),
         Err(OpenError::BadHandle(_)) | Err(OpenError::Io(_))
     ));
@@ -114,8 +118,15 @@ fn ranges_and_alignment_are_checked() {
             align: 4
         }
     );
-    assert!(region.read(30, &mut [0; 3]).is_err());
-    assert!(region.write(usize::MAX, &[0; 2]).is_err());
+    assert_eq!(
+        region.read(24, &mut [0; 16]).unwrap_err(),
+        RangeError::OutOfRange {
+            offset: 24,
+            len: 16,
+            region: 32
+        }
+    );
+    assert!(region.write(usize::MAX - 7, &[0; 8]).is_err());
     assert!(
         region.read(32, &mut []).is_ok(),
         "an empty range at the end is inside"
@@ -123,21 +134,34 @@ fn ranges_and_alignment_are_checked() {
 }
 
 #[test]
-fn copies_of_every_alignment_and_length_round_trip() {
+fn copies_are_whole_aligned_words() {
     let region = Region::create(64, &FORMAT).unwrap();
-    for offset in 0..9 {
-        for len in 0..30 {
-            let data: Vec<u8> = (0..len).map(|i| (i * 7 + offset) as u8 | 1).collect();
+    assert_eq!(
+        region.read(4, &mut [0; 8]).unwrap_err(),
+        RangeError::Misaligned {
+            offset: 4,
+            align: 8
+        }
+    );
+    assert_eq!(
+        region.write(0, &[0; 5]).unwrap_err(),
+        RangeError::NotWords { len: 5 }
+    );
+    for words in 0..8usize {
+        for offset in (0..=64 - words * 8).step_by(8) {
+            let data: Vec<u8> = (0..words * 8).map(|i| (i * 7 + offset) as u8 | 1).collect();
             region.write(0, &[0; 64]).unwrap();
             region.write(offset, &data).unwrap();
-            let mut got = vec![0; len];
+            let mut got = vec![0; data.len()];
             region.read(offset, &mut got).unwrap();
-            assert_eq!(got, data, "offset {offset} len {len}");
-            // Nothing outside the range changed.
+            assert_eq!(got, data, "offset {offset} words {words}");
             let mut all = [0; 64];
             region.read(0, &mut all).unwrap();
-            assert!(all[..offset].iter().all(|b| *b == 0));
-            assert!(all[offset + len..].iter().all(|b| *b == 0));
+            assert!(all[..offset].iter().all(|b| *b == 0), "nothing before");
+            assert!(
+                all[offset + data.len()..].iter().all(|b| *b == 0),
+                "nothing after"
+            );
         }
     }
 }

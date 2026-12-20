@@ -36,14 +36,22 @@ pub enum ReplyError {
     /// The requester was dropped.
     #[error("the requester is gone")]
     Disconnected,
+    /// This request already has its reply in this epoch; a second reply is refused, so a reader
+    /// that began on the first is never handed a rewrite under the same stamp.
+    #[error("this request was already answered")]
+    AlreadyReplied,
+    /// The reply slot is claimed by another writer: an old responder, after a restart, that was
+    /// still writing its reply. This reply is dropped and nothing of it is written.
+    #[error("the reply slot is being written by another responder")]
+    Busy,
 }
 
 /// Why [`Requester::try_recv`](crate::Requester::try_recv) returned no reply.
 ///
-/// [`std::sync::mpsc::TryRecvError`] with one more case, [`Skipped`](TryRecvError::Skipped).
+/// [`std::sync::mpsc::TryRecvError`] with one more case, [`Skipped`](TryRecvReplyError::Skipped).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub enum TryRecvError {
+pub enum TryRecvReplyError {
     /// The reply is not there yet.
     #[error("the reply is not there yet")]
     Empty,
@@ -60,12 +68,12 @@ pub enum TryRecvError {
 /// [`recv_deadline`](crate::Requester::recv_deadline) returned no reply.
 ///
 /// [`std::sync::mpsc::RecvTimeoutError`] with one more case,
-/// [`Skipped`](RecvTimeoutError::Skipped).
+/// [`Skipped`](RecvReplyTimeoutError::Skipped).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub enum RecvTimeoutError {
+pub enum RecvReplyTimeoutError {
     /// The deadline passed with no reply. A reply that comes later is counted in
-    /// [`RequesterCounters::late`](crate::RequesterCounters::late) and goes to no other request.
+    /// [`RequesterCounts::late`](crate::RequesterCounts::late) and goes to no other request.
     #[error("timed out waiting for the reply")]
     Timeout,
     /// The responder moved past this request without replying to it, or the ring went round and

@@ -15,12 +15,19 @@
 //! - **Whole replies to the asked request.** The reply copied out is checked after the copy: a
 //!   slot overwritten while it was read is thrown away and counted, and a reply to any other
 //!   request, or of an earlier epoch, is never returned.
+//! - **One writer per slot.** A reply is written under a claim of its slot (a compare-exchange
+//!   from the stamp read before writing), so a second reply to the same request
+//!   ([`ReplyError::AlreadyReplied`]) and an old responder racing a new one after a restart
+//!   ([`ReplyError::Busy`], [`ReplyError::Superseded`]) are refused before a word is written.
+//! - **Lost requests are counted** on both sides: the requester counts the slots it reused while
+//!   their request was unanswered ([`RequesterCounts::overwritten`]), the responder the requests it
+//!   passed over ([`ResponderCounts::skipped`]).
 //! - **Late replies.** A reply that comes after its wait gave up is counted
-//!   ([`RequesterCounters::late`]) and goes to no other request: a reply is delivered only to the
+//!   ([`RequesterCounts::late`]) and goes to no other request: a reply is delivered only to the
 //!   `recv` that names its number.
 //! - **A responder that moved on is answered at once.** If the responder has replied to a later
 //!   request without replying to this one (it takes the newest request and passes over older ones),
-//!   the wait ends with [`Skipped`](RecvTimeoutError::Skipped) instead of running out the deadline.
+//!   the wait ends with [`Skipped`](RecvReplyTimeoutError::Skipped) instead of running out the deadline.
 //! - **Restarts.** [`Requester::restart`] starts a new epoch, so a respawned responder is not
 //!   mistaken for the one it replaces, nor the old one's late replies for the new one's.
 //!
@@ -71,10 +78,10 @@ mod sync;
 mod types;
 
 pub use error::{
-    CreateError, OpenError, ParseHandlesError, RecvTimeoutError, ReplyError, SendError, ShareError,
-    TryRecvError,
+    CreateError, OpenError, ParseHandlesError, RecvReplyTimeoutError, ReplyError, SendError,
+    ShareError, TryRecvReplyError,
 };
 #[cfg(not(loom))]
-pub use exchange::{Handles, Requester, Responder, channel};
+pub use exchange::{Handles, Requester, Responder, Share, channel};
 pub use layout::{Layout, LayoutError};
-pub use types::{Request, RequesterCounters, ResponderCounters, Seq};
+pub use types::{Received, RequesterCounts, ResponderCounts, Seq};

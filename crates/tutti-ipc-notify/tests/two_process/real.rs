@@ -1,9 +1,10 @@
-use std::process::{Child, Command};
+use std::io::Write;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use tutti_ipc_notify::{Listener, Notifier, channel};
-use tutti_ipc_shm::{Format, Handle, Region};
+use tutti_ipc_shm::{Format, Handle, Region, Share};
 
 const FORMAT: Format = Format {
     magic: *b"notifies",
@@ -19,6 +20,7 @@ const ROUNDS: u64 = 20_000;
 /// Waits that must end because of a notification give the system this long to deliver it: a hang guard.
 const GUARD: Duration = Duration::from_secs(60);
 /// The notification word's value while its waiter is asleep (`protocol::PARKED`).
+#[cfg(unix)]
 const PARKED: u32 = 2;
 
 fn guard(seconds: u64) {
@@ -68,21 +70,33 @@ fn pair() -> Pair {
     }
 }
 
+/// Spawns this binary as the child `name` and sends it, as a line on its standard input, the
+/// handles of the region and of the two ends it holds (`-` for an end that needs none).
 fn spawn_child(pair: &Pair, name: &str) -> Kill {
     let mut command = Command::new(std::env::current_exe().unwrap());
+    command.arg("child").arg(name).stdin(Stdio::piped());
     let region = pair.region.share_with(&mut command).unwrap();
-    let a = pair.child_listens.share_with(&mut command).unwrap();
-    let b = pair.child_notifies.share_with(&mut command).unwrap();
-    command.arg("child").arg(name);
-    command.args([region.to_string(), a.to_string(), b.to_string()]);
-    Kill(command.spawn().unwrap())
+    let a = pair.child_listens.share().unwrap();
+    let b = pair.child_notifies.share().unwrap();
+    let mut child = Kill(command.spawn().unwrap());
+    let end = |share: Option<Share>| {
+        share
+            .map(|share| share.handle(&child.0).unwrap().to_string())
+            .unwrap_or_else(|| "-".to_owned())
+    };
+    let line = format!("{} {} {}", region.handle(&child.0).unwrap(), end(a), end(b));
+    writeln!(child.0.stdin.as_mut().unwrap(), "{line}").unwrap();
+    child
 }
 
-fn open_here(args: &[String]) -> Ends {
-    let handle = |i: usize| args[i].parse::<Handle>().unwrap();
-    let region = Region::open(handle(3), &FORMAT).unwrap();
-    let listens = Listener::open(region.atomic_u32(WORD_A).unwrap(), handle(4)).unwrap();
-    let notifies = Notifier::open(region.atomic_u32(WORD_B).unwrap(), handle(5)).unwrap();
+fn open_here() -> Ends {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let end = |text: &str| (text != "-").then(|| text.parse::<Handle>().unwrap());
+    let region = Region::open(parts[0].parse().unwrap(), &FORMAT).unwrap();
+    let listens = Listener::open(region.atomic_u32(WORD_A).unwrap(), end(parts[1])).unwrap();
+    let notifies = Notifier::open(region.atomic_u32(WORD_B).unwrap(), end(parts[2])).unwrap();
     Ends {
         region,
         listens,
@@ -98,7 +112,7 @@ fn deadline() -> Instant {
 
 fn child(args: &[String]) -> i32 {
     guard(120);
-    let ends = open_here(args);
+    let ends = open_here();
     match args[2].as_str() {
         // Wait for A, add one to the counter, notify B: the reply to every request.
         "echo" => {
@@ -174,16 +188,14 @@ fn a_killed_child_does_not_hang_the_parent() {
 
 /// The sleeper and the notifier map the region at different addresses: the wake must find
 /// the sleeper by what is behind the page, not by the address (a private futex would lose it).
+/// Unix only: it opens the notifier in this process, with no handle to give.
+#[cfg(unix)]
 fn a_notification_through_another_mapping_wakes_a_parked_waiter() {
+    use std::os::fd::{AsFd, AsRawFd};
     let pair = pair();
-    let mut command = Command::new("unused");
-    let region_handle = pair.region.share_with(&mut command).unwrap();
-    let other = Region::open(region_handle, &FORMAT).unwrap();
-    let notifier = Notifier::open(
-        other.atomic_u32(WORD_A).unwrap(),
-        pair.to_child.share_with(&mut command).unwrap(),
-    )
-    .unwrap();
+    let own = Handle::new(pair.region.as_fd().as_raw_fd() as u64);
+    let other = Region::open(own, &FORMAT).unwrap();
+    let notifier = Notifier::open(other.atomic_u32(WORD_A).unwrap(), None).unwrap();
     let word = pair.region.atomic_u32(WORD_A).unwrap();
     let thread = std::thread::spawn(move || {
         // Notify only once the waiter has announced it is parked, so the notification must wake a sleeper.
@@ -204,7 +216,8 @@ fn main() {
         std::process::exit(child(&args));
     }
     guard(300);
-    let tests: Vec<(&str, fn())> = vec![
+    #[allow(unused_mut)]
+    let mut tests: Vec<(&str, fn())> = vec![
         (
             "a_round_trip_per_block_across_processes",
             a_round_trip_per_block_across_processes,
@@ -217,11 +230,12 @@ fn main() {
             "a_killed_child_does_not_hang_the_parent",
             a_killed_child_does_not_hang_the_parent,
         ),
-        (
-            "a_notification_through_another_mapping_wakes_a_parked_waiter",
-            a_notification_through_another_mapping_wakes_a_parked_waiter,
-        ),
     ];
+    #[cfg(unix)]
+    tests.push((
+        "a_notification_through_another_mapping_wakes_a_parked_waiter",
+        a_notification_through_another_mapping_wakes_a_parked_waiter,
+    ));
     let mut failed = 0;
     for (name, test) in tests {
         match std::panic::catch_unwind(test) {

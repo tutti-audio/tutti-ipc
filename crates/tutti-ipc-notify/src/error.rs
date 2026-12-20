@@ -19,11 +19,11 @@ pub enum OpenError {
     Io(#[from] io::Error),
 }
 
-/// Why [`Notifier::share_with`](crate::Notifier::share_with) or [`Listener::share_with`](crate::Listener::share_with) failed.
+/// Why [`Notifier::share`](crate::Notifier::share) or [`Listener::share`](crate::Listener::share) failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ShareError {
-    /// Windows: the system refused to mark the event inheritable.
-    #[error("making the notification's operating system object inheritable failed")]
+    /// Windows: the system refused to duplicate the event.
+    #[error("sharing the notification's operating system object failed")]
     Io(#[from] io::Error),
 }

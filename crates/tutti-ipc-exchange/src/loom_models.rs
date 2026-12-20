@@ -20,10 +20,28 @@
 //!   the new request or reply passes the check: the payload is not one repeated byte, or is not
 //!   the answer to the asked number); `read_retry` removed from the requester's `poll` or the
 //!   responder's `poll`.
-//! - `an_old_responder_cannot_answer_a_new_request`: a requester that compares only the sequence
-//!   number of a stamp and not its epoch (the old responder's reply, stamped with the old epoch, is
-//!   delivered as the answer to the new request with the same number); `restart` that does not
-//!   reset the heads while the check on the head ignores the epoch.
+//! - `an_old_responder_cannot_answer_a_new_request`: the old responder runs while the restart
+//!   happens, so two orders of its stores against the restart's are explored. (a) Its reply lands
+//!   whole before the restart: the slot holds the old epoch's stamp for number 1 when the new
+//!   epoch asks for number 1. A requester that compares only the sequence number of a stamp
+//!   (`found == want` weakened to a sequence-only compare) delivers `[99; 16]`, and the model's
+//!   `Err(NotYet)` fails. (b) Its head store lands after the restart reset the heads, so the head
+//!   word holds the old epoch's stamp for number 1: with `same_epoch` always true, `seq_in` reads
+//!   it as the new epoch's reply to number 1 and `poll` answers `Skipped`, and `Err(NotYet)` fails;
+//!   so does a `restart` that leaves the heads alone while the head check ignores the epoch. With
+//!   the epoch kept, the head is read as no reply of this epoch and the answer is `NotYet`.
+//! - `a_restart_between_the_check_and_the_write_never_tears_a_reply`: two writers in one reply
+//!   slot. The old responder's `reply` and the new responder's run against each other with two
+//!   preemptions enough to interleave their stores: the old begins, the new begins and stores its
+//!   first word, the old stores its words and publishes, the new stores its second word and
+//!   publishes, which leaves `[99, 77]` under the new epoch's stamp, and `try_recv` (the same
+//!   stamp before and after the copy) delivers it; the model's `[77; 16]` check fails. The claim
+//!   (`seqlock::write_claim`, a compare-exchange from the stamp read before writing) lets only one
+//!   of the two write: the other gets `Busy` or `Superseded` and stores no word, so the reply is
+//!   whole or lost. Removing the claim (a plain `write_begin`) or making it unconditional is
+//!   caught; so is a `write_claim` that does not compare.
+//!
+//! The models run with `LOOM_MAX_PREEMPTIONS=3` (CI sets it); the unbounded search is far longer.
 
 use std::time::{Duration, Instant};
 
@@ -143,13 +161,17 @@ impl Listen for ModelChannel {
     }
 }
 
+/// The words and the two notification channels the ends share.
+fn parts() -> (Shared, ModelChannel, ModelChannel) {
+    (Shared::new(), ModelChannel::new(2), ModelChannel::new(2))
+}
+
+type ModelRequester = Requester<Shared, ModelChannel, ModelChannel>;
+type ModelResponder = Responder<Shared, ModelChannel, ModelChannel>;
+
 /// The two ends over one set of words, with a notification channel each way.
-fn ends() -> (
-    Requester<Shared, ModelChannel, ModelChannel>,
-    Responder<Shared, ModelChannel, ModelChannel>,
-) {
-    let mem = Shared::new();
-    let (request, reply) = (ModelChannel::new(2), ModelChannel::new(2));
+fn ends() -> (ModelRequester, ModelResponder) {
+    let (mem, request, reply) = parts();
     let requester = Requester::new(mem.clone(), request.clone(), reply.clone(), SHAPE);
     let responder = Responder::new(mem, request, reply, SHAPE);
     (requester, responder)
@@ -223,12 +245,12 @@ fn an_old_responder_cannot_answer_a_new_request() {
         let mut buf = [0; 16];
         let taken = old.try_recv(&mut buf).unwrap();
         assert_eq!(taken.seq, first);
-        requester.restart();
+        // The old responder is running before the restart, so its reply can pass its epoch check
+        // and then land anywhere among the restart's stores.
         let thread = thread::spawn(move || {
-            // Superseded if it notices the restart first; otherwise its reply is written with the
-            // old epoch.
             let _ = old.reply(taken.seq, &[99; 16]);
         });
+        requester.restart();
         let second = requester.send(&[2; 16]).unwrap();
         assert_eq!(second, first, "the new epoch numbers from 1 again");
         let mut out = [0; 16];
@@ -238,5 +260,37 @@ fn an_old_responder_cannot_answer_a_new_request() {
             Err(Miss::NotYet)
         );
         thread.join().unwrap();
+    });
+}
+
+#[test]
+fn a_restart_between_the_check_and_the_write_never_tears_a_reply() {
+    loom::model(|| {
+        let (mem, request, reply) = parts();
+        let mut requester = Requester::new(mem.clone(), request.clone(), reply.clone(), SHAPE);
+        let mut old = Responder::new(mem.clone(), request.clone(), reply.clone(), SHAPE);
+        let first = requester.send(&[1; 16]).unwrap();
+        let mut buf = [0; 16];
+        let taken = old.try_recv(&mut buf).unwrap();
+        assert_eq!(taken.seq, first);
+        // The old responder's reply starts before the restart (it passes the epoch check) and
+        // finishes after the new responder has begun its own reply to the same number.
+        let thread = thread::spawn(move || {
+            let _ = old.reply(taken.seq, &[99; 16]);
+        });
+        requester.restart();
+        let mut new = Responder::new(mem, request, reply, SHAPE);
+        let second = requester.send(&[2; 16]).unwrap();
+        assert_eq!(second, first);
+        let taken = new.try_recv(&mut buf).unwrap();
+        // The claim may refuse this reply (the old responder holds the slot): that is a lost
+        // reply, never a torn one.
+        let _ = new.reply(taken.seq, &[77; 16]);
+        thread.join().unwrap();
+        let mut out = [0; 16];
+        match requester.try_recv(second, &mut out) {
+            Ok(n) => assert_eq!((n, out), (16, [77; 16]), "the new responder's reply, whole"),
+            Err(miss) => assert!(matches!(miss, Miss::NotYet | Miss::Skipped), "{miss:?}"),
+        }
     });
 }

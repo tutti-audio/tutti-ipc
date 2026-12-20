@@ -33,32 +33,40 @@ impl Drop for Kill {
     }
 }
 
-fn spawn_child(region: &Region, name: &str, extra: &[&str], stdin: bool) -> Kill {
+/// Spawns this binary as the child `name`, shares `region` with it and sends it the handle as the
+/// first line of its standard input.
+fn spawn_child(region: &Region, name: &str, extra: &[&str]) -> Kill {
     let mut command = Command::new(std::env::current_exe().unwrap());
-    let handle = region.share_with(&mut command).unwrap();
     command
         .arg("child")
         .arg(name)
-        .arg(handle.to_string())
-        .args(extra);
-    if stdin {
-        command.stdin(Stdio::piped());
-    }
-    Kill(command.spawn().unwrap())
+        .args(extra)
+        .stdin(Stdio::piped());
+    let share = region.share_with(&mut command).unwrap();
+    let mut child = Kill(command.spawn().unwrap());
+    let handle = share.handle(&child.0).unwrap();
+    writeln!(child.0.stdin.as_mut().unwrap(), "{handle}").unwrap();
+    child
 }
 
-fn open_here(args: &[String]) -> Region {
-    let handle: Handle = args[3].parse().unwrap();
-    Region::open(handle, &FORMAT).unwrap()
+fn read_line() -> String {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    line
+}
+
+fn read_handle() -> Handle {
+    read_line().trim().parse().unwrap()
 }
 
 // ---- the children ----
 
 fn child(args: &[String]) -> i32 {
     guard(120);
+    let handle = read_handle();
     match args[2].as_str() {
         "increment" => {
-            let region = open_here(args);
+            let region = Region::open(handle, &FORMAT).unwrap();
             let counter = region.atomic_u64(0).unwrap();
             for _ in 0..ROUNDS {
                 counter.fetch_add(1, Ordering::Relaxed);
@@ -66,8 +74,7 @@ fn child(args: &[String]) -> i32 {
             0
         }
         "open-expect" => {
-            let handle: Handle = args[3].parse().unwrap();
-            let wanted = match args[4].as_str() {
+            let wanted = match args[3].as_str() {
                 "version" => Format {
                     version: 2,
                     ..FORMAT
@@ -83,7 +90,7 @@ fn child(args: &[String]) -> i32 {
                 other => panic!("unknown mismatch {other}"),
             };
             let error = Region::open(handle, &wanted).unwrap_err();
-            let ok = match args[4].as_str() {
+            let ok = match args[3].as_str() {
                 "version" => matches!(error, OpenError::Version { ours: 2, theirs: 1 }),
                 "layout" => matches!(
                     error,
@@ -98,24 +105,23 @@ fn child(args: &[String]) -> i32 {
         }
         "after-parent-dropped" => {
             // Wait for the parent to say its copy is gone, then read what it wrote.
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line).unwrap();
-            let region = open_here(args);
-            let mut got = [0; 5];
+            read_line();
+            let region = Region::open(handle, &FORMAT).unwrap();
+            let mut got = [0; 8];
             region.read(8, &mut got).unwrap();
-            i32::from(&got != b"alive")
+            i32::from(&got != b"alive!!!")
         }
-        "truncate" => truncate_child(args),
+        "truncate" => truncate_child(handle),
         other => panic!("unknown child {other}"),
     }
 }
 
 /// The child tries to shrink the object it inherited and reports what the OS answered.
 #[cfg(unix)]
-fn truncate_child(args: &[String]) -> i32 {
+fn truncate_child(handle: Handle) -> i32 {
     use std::os::fd::BorrowedFd;
-    let _region = open_here(args);
-    let raw: i32 = args[3].parse().unwrap();
+    let _region = Region::open(handle, &FORMAT).unwrap();
+    let raw = i32::try_from(handle.get()).unwrap();
     // SAFETY: the descriptor was inherited from the parent and stays open for this call; the
     // test only asks the OS to truncate it.
     let fd = unsafe { BorrowedFd::borrow_raw(raw) };
@@ -139,7 +145,7 @@ fn expected_truncate_error() -> Option<rustix::io::Errno> {
 }
 
 #[cfg(windows)]
-fn truncate_child(_args: &[String]) -> i32 {
+fn truncate_child(_handle: Handle) -> i32 {
     // A section has no size to change: nothing to try.
     0
 }
@@ -148,7 +154,7 @@ fn truncate_child(_args: &[String]) -> i32 {
 
 fn increments_from_two_processes_add_up() {
     let region = Region::create(64, &FORMAT).unwrap();
-    let mut child = spawn_child(&region, "increment", &[], false);
+    let mut child = spawn_child(&region, "increment", &[]);
     let counter = region.atomic_u64(0).unwrap();
     for _ in 0..ROUNDS {
         counter.fetch_add(1, Ordering::Relaxed);
@@ -160,15 +166,15 @@ fn increments_from_two_processes_add_up() {
 fn a_mismatched_header_is_refused_by_the_child() {
     for kind in ["version", "layout", "magic"] {
         let region = Region::create(64, &FORMAT).unwrap();
-        let mut child = spawn_child(&region, "open-expect", &[kind], false);
+        let mut child = spawn_child(&region, "open-expect", &[kind]);
         assert!(child.0.wait().unwrap().success(), "child refused {kind}");
     }
 }
 
 fn the_child_keeps_the_region_when_the_parent_drops_its_copy() {
     let region = Region::create(64, &FORMAT).unwrap();
-    region.write(8, b"alive").unwrap();
-    let mut child = spawn_child(&region, "after-parent-dropped", &[], true);
+    region.write(8, b"alive!!!").unwrap();
+    let mut child = spawn_child(&region, "after-parent-dropped", &[]);
     drop(region);
     writeln!(child.0.stdin.as_mut().unwrap()).unwrap();
     assert!(child.0.wait().unwrap().success());
@@ -176,7 +182,7 @@ fn the_child_keeps_the_region_when_the_parent_drops_its_copy() {
 
 fn a_peer_cannot_truncate_the_object() {
     let region = Region::create(64, &FORMAT).unwrap();
-    let mut child = spawn_child(&region, "truncate", &[], false);
+    let mut child = spawn_child(&region, "truncate", &[]);
     assert!(
         child.0.wait().unwrap().success(),
         "the OS refused the truncate as documented"

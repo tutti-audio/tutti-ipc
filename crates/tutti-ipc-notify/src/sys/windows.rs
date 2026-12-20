@@ -1,4 +1,4 @@
-//! Windows: an unnamed auto-reset event, shared with the child by handle inheritance. (`WaitOnAddress`
+//! Windows: an unnamed auto-reset event, duplicated into the child's process. (`WaitOnAddress`
 //! is documented for one process only, so it is not used.) A timeout is a whole number of
 //! milliseconds, rounded up, and fires when the system timer next ticks: late by up to a tick unless
 //! the process raised the timer resolution.
@@ -6,15 +6,12 @@
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::process::Command;
 use std::ptr;
 use std::sync::atomic::AtomicU32;
 use std::time::Duration;
 
-use tutti_ipc_shm::Handle;
-use windows_sys::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
-};
+use tutti_ipc_shm::{Handle, Share};
+use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, INFINITE, SetEvent, WaitForSingleObject,
 };
@@ -28,7 +25,7 @@ pub(crate) struct Os(OwnedHandle);
 impl Os {
     pub(crate) fn create() -> io::Result<Os> {
         // SAFETY: no security attributes and no name: the event is private to this process until
-        // `share_with` marks it inheritable; auto-reset, initially not set.
+        // `share` duplicates it into a child; auto-reset, initially not set.
         let event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
         if event.is_null() {
             return Err(io::Error::last_os_error());
@@ -37,25 +34,20 @@ impl Os {
         Ok(Os(unsafe { OwnedHandle::from_raw_handle(event.cast()) }))
     }
 
-    pub(crate) fn open(handle: Handle) -> io::Result<Os> {
+    pub(crate) fn open(handle: Option<Handle>) -> io::Result<Os> {
         let raw = handle
-            .get()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+            .get();
         let source = usize::try_from(raw)
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?
             as HANDLE;
         duplicate(source).map(Os)
     }
 
-    pub(crate) fn share_with(&self, _command: &mut Command) -> io::Result<Handle> {
-        let raw = self.0.as_raw_handle();
-        // SAFETY: `raw` is open for the life of `self`; the call only sets a flag on it.
-        let set =
-            unsafe { SetHandleInformation(raw.cast(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
-        if set == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Handle::new(raw as usize as u64))
+    /// A duplicate of the event for the child: [`Share::handle`] duplicates it again into the
+    /// child's process, so nothing is inherited.
+    pub(crate) fn share(&self) -> io::Result<Option<Share>> {
+        Ok(Some(Share::from_handle(self.0.try_clone()?)))
     }
 
     pub(crate) fn try_clone(&self) -> io::Result<Os> {

@@ -3,7 +3,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use tutti_ipc_exchange::{
-    Handles, Layout, OpenError, RecvTimeoutError, ReplyError, Requester, Responder,
+    Handles, Layout, OpenError, RecvReplyTimeoutError, ReplyError, Requester, Responder,
 };
 
 /// A wait that must end because of an event gets this long: a hang guard, never a measure.
@@ -55,11 +55,15 @@ impl Drop for Kill {
 
 fn spawn_child(requester: &Requester, role: &str) -> Kill {
     let mut command = Command::new(std::env::current_exe().unwrap());
-    let handles = requester.share_with(&mut command).unwrap();
-    command.args(["child", role, &handles.to_string()]);
+    command.args(["child", role]);
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let share = requester.share_with(&mut command).unwrap();
     let mut child = command.spawn().unwrap();
-    let stdin = child.stdin.take().unwrap();
+    // The handles are the first line the child reads from its standard input.
+    let handles = share.handles(&child).unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{handles}").unwrap();
+    stdin.flush().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
     Kill {
         child,
@@ -82,7 +86,11 @@ fn hold() {
 
 fn child(args: &[String]) -> i32 {
     guard(120);
-    let handles: Handles = args[3].parse().unwrap();
+    let handles: Handles = {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        line.trim().parse().unwrap()
+    };
     if args[2] == "wrong-layout" {
         let refused = Responder::open(handles, Layout::new(64, 64, 16).unwrap());
         return i32::from(!matches!(
@@ -135,7 +143,7 @@ fn child(args: &[String]) -> i32 {
             say("ready");
             hold();
             let request = responder.recv_timeout(GUARD, &mut buf).unwrap();
-            if request.skipped != 2 || responder.counters().skipped != 2 {
+            if request.skipped != 2 || responder.counts().skipped != 2 {
                 return 1;
             }
             responder
@@ -184,12 +192,12 @@ fn round_trips_lockstep_and_pipelined() {
             let (seq, request) = pending.pop_front().unwrap();
             match requester.recv_timeout(seq, GUARD, &mut reply) {
                 Ok(n) => assert_eq!(&reply[..n], answer(&request).as_slice()),
-                Err(RecvTimeoutError::Skipped) => {}
+                Err(RecvReplyTimeoutError::Skipped) => {}
                 Err(other) => panic!("{other:?}"),
             }
         }
     }
-    assert_eq!(requester.counters().torn, 0);
+    assert_eq!(requester.counts().torn, 0);
     drop(requester);
     assert!(
         child.child.wait().unwrap().success(),
@@ -207,7 +215,7 @@ fn a_late_reply_is_discarded_and_counted() {
     // The deadline is "now": the child holds the reply, so this one gives up.
     assert_eq!(
         requester.recv_deadline(slow, Instant::now(), &mut buf),
-        Err(RecvTimeoutError::Timeout)
+        Err(RecvReplyTimeoutError::Timeout)
     );
     child.line_to_child(); // it replies now, after the deadline
     let next = requester.send(b"next").unwrap();
@@ -217,7 +225,7 @@ fn a_late_reply_is_discarded_and_counted() {
         b"ofyu",
         "the reply to the request asked for, not the late one"
     );
-    assert_eq!(requester.counters().late, 1);
+    assert_eq!(requester.counts().late, 1);
     drop(requester);
     assert!(child.child.wait().unwrap().success());
 }
@@ -236,11 +244,11 @@ fn a_reply_past_the_asked_one_is_answered_at_once() {
     // A minute of deadline, answered as "moved on" because the reply to a later request is in.
     assert_eq!(
         requester.recv_timeout(first, GUARD, &mut buf),
-        Err(RecvTimeoutError::Skipped)
+        Err(RecvReplyTimeoutError::Skipped)
     );
     assert_eq!(
         requester.recv_timeout(second, GUARD, &mut buf),
-        Err(RecvTimeoutError::Skipped)
+        Err(RecvReplyTimeoutError::Skipped)
     );
     drop(requester);
     assert!(
@@ -260,18 +268,18 @@ fn a_killed_child_never_hangs_the_requester() {
     // The wait ends at its deadline (a short one: the child is dead and nothing will answer).
     assert_eq!(
         requester.recv_timeout(seq, Duration::from_millis(50), &mut buf),
-        Err(RecvTimeoutError::Timeout)
+        Err(RecvReplyTimeoutError::Timeout)
     );
     // Sending never waits, and a ring that goes round only overwrites.
     for i in 0..20u8 {
         let seq = requester.send(&[i]).unwrap();
         assert_eq!(
             requester.recv_deadline(seq, Instant::now(), &mut buf),
-            Err(RecvTimeoutError::Timeout)
+            Err(RecvReplyTimeoutError::Timeout)
         );
     }
     // A killed process sets no flag: it is not "disconnected", it is silent.
-    assert!(requester.counters().late == 0);
+    assert!(requester.counts().late == 0);
 }
 
 fn a_restart_supersedes_the_old_child_and_a_new_one_answers() {
@@ -295,7 +303,7 @@ fn a_restart_supersedes_the_old_child_and_a_new_one_answers() {
     let next = requester.send(b"x").unwrap();
     assert_eq!(requester.recv_timeout(next, GUARD, &mut buf), Ok(1));
     assert_eq!(buf[0], b'y');
-    assert_eq!(requester.counters().stale, 0);
+    assert_eq!(requester.counts().stale, 0);
     drop(requester);
     assert!(new.child.wait().unwrap().success());
 }

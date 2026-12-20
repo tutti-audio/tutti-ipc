@@ -16,7 +16,8 @@
 //! Supported: Linux, macOS 15 and later, and Windows.
 //!
 //! ```no_run
-//! use std::process::Command;
+//! use std::io::Write;
+//! use std::process::{Command, Stdio};
 //! use tutti_ipc_shm::{Format, Handle, Region};
 //!
 //! const FORMAT: Format = Format { magic: *b"my-app!!", version: 1, layout: 0 };
@@ -24,12 +25,15 @@
 //! // The parent:
 //! let region = Region::create(4096, &FORMAT)?;
 //! let mut command = Command::new("my-child");
-//! let handle = region.share_with(&mut command)?;
-//! let mut child = command.arg(handle.to_string()).spawn()?;
+//! command.stdin(Stdio::piped());
+//! let share = region.share_with(&mut command)?;
+//! let mut child = command.spawn()?;
+//! let handle = share.handle(&child)?;
+//! writeln!(child.stdin.take().unwrap(), "{handle}")?;
 //!
-//! // The child (`std::env::args().nth(1)`):
-//! # let argument = String::new();
-//! let region = Region::open(argument.parse::<Handle>()?, &FORMAT)?;
+//! // The child reads the number from its standard input:
+//! # let line = String::new();
+//! let region = Region::open(line.trim().parse::<Handle>()?, &FORMAT)?;
 //! # child.kill()?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -39,8 +43,10 @@
 mod error;
 mod handle;
 mod region;
+mod share;
 mod sys;
 
 pub use error::{CreateError, OpenError, RangeError, ShareError};
 pub use handle::Handle;
 pub use region::{Format, Region, SharedU32, SharedU64};
+pub use share::Share;

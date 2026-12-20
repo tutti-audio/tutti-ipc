@@ -185,4 +185,32 @@ mod tests {
         );
         assert_eq!(word.load(Ordering::Relaxed), IDLE);
     }
+
+    /// A peer that stores any value into the word it shares: neither end panics or waits on it,
+    /// whatever it holds, and a past deadline ends every wait.
+    #[test]
+    fn a_scribbled_word_cannot_panic_or_hang_either_end() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..2000 {
+            let word = AtomicU32::new(match round % 4 {
+                0 => IDLE,
+                1 => NOTIFIED,
+                2 => PARKED,
+                _ => next() as u32,
+            });
+            let os = Recorder::default();
+            notify(&os, &word);
+            let _ = wait(&os, &word, || None);
+            word.store(next() as u32, Ordering::Relaxed);
+            let _ = wait(&os, &word, || None);
+            word.store(next() as u32, Ordering::Relaxed);
+            notify(&os, &word);
+        }
+    }
 }

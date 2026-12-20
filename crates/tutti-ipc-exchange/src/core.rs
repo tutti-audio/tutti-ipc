@@ -31,7 +31,7 @@ use crate::mem::{Cell, Listen, Mem, Notify, Part, Wake};
 use crate::seqlock::{self, Read};
 use crate::stamp::{gone, is_after, next_epoch, parts, same_epoch, seq_in, stamp};
 use crate::sync::Ordering;
-use crate::types::{Request, RequesterCounters, ResponderCounters, Seq};
+use crate::types::{Received, RequesterCounts, ResponderCounts, Seq};
 
 /// Why the requester has no reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +71,7 @@ pub(crate) struct Requester<M: Mem, N: Notify, L: Listen> {
     abandoned: Box<[Option<u32>]>,
     /// The last other-epoch stamp counted as stale, so one stale reply is counted once.
     last_stale: u64,
-    counters: RequesterCounters,
+    counts: RequesterCounts,
 }
 
 impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
@@ -86,7 +86,7 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
             next: 1,
             abandoned: vec![None; shape.depth].into_boxed_slice(),
             last_stale: 0,
-            counters: RequesterCounters::default(),
+            counts: RequesterCounts::default(),
         }
     }
 
@@ -94,8 +94,8 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
         &self.mem
     }
 
-    pub(crate) fn counters(&self) -> RequesterCounters {
-        self.counters
+    pub(crate) fn counts(&self) -> RequesterCounts {
+        self.counts
     }
 
     pub(crate) fn restart(&mut self) {
@@ -106,10 +106,20 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
             .store(u64::from(self.epoch), Ordering::Release);
         self.mem.cell(Cell::RequestHead).store(0, Ordering::Release);
         self.mem.cell(Cell::ReplyHead).store(0, Ordering::Release);
+        // A responder stopped inside a reply leaves its slot claimed for ever: free those, so the
+        // new responder can answer there. (Only a claim: a published stamp is left as it is.)
+        for slot in 0..self.shape.depth {
+            let _ = self.mem.cell(Cell::ReplyStamp(slot)).compare_exchange(
+                seqlock::BUSY,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
         self.next = 1;
         for entry in &mut self.abandoned {
             if entry.take().is_some() {
-                self.counters.skipped += 1;
+                self.counts.skipped += 1;
             }
         }
         self.last_stale = 0;
@@ -129,6 +139,17 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
         self.next = seq.wrapping_add(1);
         let slot = slot_of(seq, self.shape.depth);
         let word = self.mem.cell(Cell::RequestStamp(slot));
+        // The slot is reused: if it holds a request of this epoch that the responder has neither
+        // answered nor passed over, that request is lost to the ring.
+        let replied = seq_in(
+            self.mem.cell(Cell::ReplyHead).load(Ordering::Acquire),
+            self.epoch,
+        );
+        if seq_in(word.load(Ordering::Relaxed), self.epoch)
+            .is_some_and(|old| replied.is_none_or(|replied| is_after(old, replied)))
+        {
+            self.counts.overwritten += 1;
+        }
         seqlock::write_begin(word);
         self.mem
             .cell(Cell::RequestLen(slot))
@@ -172,7 +193,9 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
                 Err(Miss::NotYet) => {}
                 done => return done,
             }
-            if self.reply_listen.wait(deadline) == Wake::TimedOut {
+            // The clock is read after every look, so a peer that keeps notifying cannot hold the
+            // wait past the deadline; a deadline already past never reaches the listener.
+            if Instant::now() >= deadline || self.reply_listen.wait(deadline) == Wake::TimedOut {
                 break;
             }
         }
@@ -181,7 +204,7 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
             Err(Miss::NotYet) => {
                 let slot = slot_of(seq.0, self.shape.depth);
                 if self.abandoned[slot].replace(seq.0).is_some() {
-                    self.counters.skipped += 1;
+                    self.counts.skipped += 1;
                 }
                 Err(Miss::NotYet)
             }
@@ -207,7 +230,7 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
                 let n = len.min(buf.len());
                 self.mem.read(Part::Reply(slot), &mut buf[..n]);
                 if seqlock::read_retry(word, found) {
-                    self.counters.torn += 1;
+                    self.counts.torn += 1;
                     return Err(Miss::Skipped);
                 }
                 // Asked for again after a timeout and here after all: not late.
@@ -222,7 +245,7 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
                     && found != self.last_stale
                 {
                     self.last_stale = found;
-                    self.counters.stale += 1;
+                    self.counts.stale += 1;
                 }
             }
             Read::Busy | Read::Unwritten => {}
@@ -253,9 +276,9 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
             self.abandoned[slot] = None;
             let word = self.mem.cell(Cell::ReplyStamp(slot));
             if seqlock::read_begin(word) == Read::Published(stamp(self.epoch, seq)) {
-                self.counters.late += 1;
+                self.counts.late += 1;
             } else {
-                self.counters.skipped += 1;
+                self.counts.skipped += 1;
             }
         }
     }
@@ -282,7 +305,7 @@ pub(crate) struct Responder<M: Mem, N: Notify, L: Listen> {
     epoch: u32,
     /// The newest request taken in this epoch; 0 before the first, as numbers start at 1.
     last_taken: u32,
-    counters: ResponderCounters,
+    counts: ResponderCounts,
 }
 
 impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
@@ -295,15 +318,15 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
             shape,
             epoch,
             last_taken: 0,
-            counters: ResponderCounters::default(),
+            counts: ResponderCounts::default(),
         }
     }
 
-    pub(crate) fn counters(&self) -> ResponderCounters {
-        self.counters
+    pub(crate) fn counts(&self) -> ResponderCounts {
+        self.counts
     }
 
-    pub(crate) fn try_recv(&mut self, buf: &mut [u8]) -> Result<Request, Idle> {
+    pub(crate) fn try_recv(&mut self, buf: &mut [u8]) -> Result<Received, Idle> {
         self.poll(buf)
     }
 
@@ -311,20 +334,20 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
         &mut self,
         deadline: Instant,
         buf: &mut [u8],
-    ) -> Result<Request, Idle> {
+    ) -> Result<Received, Idle> {
         loop {
             match self.poll(buf) {
                 Err(Idle::NotYet) => {}
                 done => return done,
             }
-            if self.request_listen.wait(deadline) == Wake::TimedOut {
+            if Instant::now() >= deadline || self.request_listen.wait(deadline) == Wake::TimedOut {
                 break;
             }
         }
         self.poll(buf)
     }
 
-    fn poll(&mut self, buf: &mut [u8]) -> Result<Request, Idle> {
+    fn poll(&mut self, buf: &mut [u8]) -> Result<Received, Idle> {
         // Gone first, then the head: a requester that sent and dropped is seen sent.
         let gone_now =
             self.mem.cell(Cell::RequesterGone).load(Ordering::Acquire) == gone(self.epoch);
@@ -358,13 +381,13 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
             let n = len.min(buf.len());
             self.mem.read(Part::Request(slot), &mut buf[..n]);
             if seqlock::read_retry(word, found) {
-                self.counters.torn += 1;
+                self.counts.torn += 1;
                 continue;
             }
             let skipped = seq.wrapping_sub(self.last_taken).wrapping_sub(1);
-            self.counters.skipped += u64::from(skipped);
+            self.counts.skipped += u64::from(skipped);
             self.last_taken = seq;
-            return Ok(Request {
+            return Ok(Received {
                 seq: Seq(seq),
                 len: n,
                 skipped,
@@ -377,6 +400,20 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
         }
     }
 
+    fn superseded(&self) -> bool {
+        self.mem.cell(Cell::Epoch).load(Ordering::Acquire) as u32 != self.epoch
+    }
+
+    /// Why a claim failed: a restart, or another writer in the slot (an old responder's reply
+    /// still being written).
+    fn lost_claim(&self) -> ReplyError {
+        if self.superseded() {
+            ReplyError::Superseded
+        } else {
+            ReplyError::Busy
+        }
+    }
+
     pub(crate) fn reply(&mut self, seq: Seq, reply: &[u8]) -> Result<(), ReplyError> {
         if reply.len() > self.shape.reply_len {
             return Err(ReplyError::TooLong {
@@ -384,7 +421,7 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
                 max: self.shape.reply_len,
             });
         }
-        if self.mem.cell(Cell::Epoch).load(Ordering::Acquire) as u32 != self.epoch {
+        if self.superseded() {
             return Err(ReplyError::Superseded);
         }
         if self.mem.cell(Cell::RequesterGone).load(Ordering::Acquire) == gone(self.epoch) {
@@ -392,12 +429,28 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
         }
         let slot = slot_of(seq.0, self.shape.depth);
         let word = self.mem.cell(Cell::ReplyStamp(slot));
-        seqlock::write_begin(word);
+        let stamp = stamp(self.epoch, seq.0);
+        // Claim the slot before writing a word of it: the claim is a compare-exchange from the
+        // stamp read here, so a writer that finds the slot changed or busy writes nothing. That
+        // keeps the slot's seqlock to one writer: a second reply to this number, or an old
+        // responder racing a new one after a restart, fails here instead of mixing words.
+        let current = word.load(Ordering::Acquire);
+        if current == stamp {
+            return Err(ReplyError::AlreadyReplied);
+        }
+        if current == seqlock::BUSY || !seqlock::write_claim(word, current) {
+            return Err(self.lost_claim());
+        }
+        // A restart that came between the check above and the claim: nothing was written yet, so
+        // give the slot back as it was.
+        if self.superseded() {
+            seqlock::write_release(word, current);
+            return Err(ReplyError::Superseded);
+        }
         self.mem
             .cell(Cell::ReplyLen(slot))
             .store(reply.len() as u64, Ordering::Relaxed);
         self.mem.write(Part::Reply(slot), reply);
-        let stamp = stamp(self.epoch, seq.0);
         seqlock::write_end(word, stamp);
         // The head only moves forward: answering an older request after a newer one leaves it.
         let head = self.mem.cell(Cell::ReplyHead);
@@ -563,7 +616,7 @@ mod tests {
         // The responder takes the newest and passes over the other two.
         let request = responder.try_recv(&mut buf).unwrap();
         assert_eq!((request.seq, request.skipped, buf[0]), (third, 2, 3));
-        assert_eq!(responder.counters().skipped, 2);
+        assert_eq!(responder.counts().skipped, 2);
         responder.reply(third, &[33]).unwrap();
         // The deadline is far, but a request the responder moved past is answered now.
         let far = now() + Duration::from_secs(3600);
@@ -597,8 +650,8 @@ mod tests {
         buf = [0; 16];
         assert_eq!(requester.recv_deadline(next, now(), &mut buf), Ok(1));
         assert_eq!(buf[0], 222, "the reply of the request asked for");
-        assert_eq!(requester.counters().late, 1);
-        assert_eq!(requester.counters().skipped, 0);
+        assert_eq!(requester.counts().late, 1);
+        assert_eq!(requester.counts().skipped, 0);
     }
 
     #[test]
@@ -615,7 +668,7 @@ mod tests {
         assert_eq!(requester.try_recv(seq, &mut buf), Ok(1));
         let other = requester.send(&[2]).unwrap();
         let _ = requester.try_recv(other, &mut buf);
-        assert_eq!(requester.counters().late, 0);
+        assert_eq!(requester.counts().late, 0);
     }
 
     #[test]
@@ -632,12 +685,8 @@ mod tests {
         assert_eq!(taken.seq, second);
         responder.reply(second, &[2]).unwrap();
         assert_eq!(requester.try_recv(second, &mut buf), Ok(1));
-        assert_eq!(
-            requester.counters().skipped,
-            1,
-            "the first never got a reply"
-        );
-        assert_eq!(requester.counters().late, 0);
+        assert_eq!(requester.counts().skipped, 1, "the first never got a reply");
+        assert_eq!(requester.counts().late, 0);
     }
 
     #[test]
@@ -671,9 +720,9 @@ mod tests {
             .cell(Cell::ReplyHead)
             .store(stamp(0, first.0), Ordering::Release);
         assert_eq!(requester.try_recv(second, &mut buf), Err(Miss::NotYet));
-        assert_eq!(requester.counters().stale, 1);
+        assert_eq!(requester.counts().stale, 1);
         assert_eq!(requester.try_recv(second, &mut buf), Err(Miss::NotYet));
-        assert_eq!(requester.counters().stale, 1, "counted once");
+        assert_eq!(requester.counts().stale, 1, "counted once");
         // The new responder's reply is taken.
         let mut new = Responder::new(requester.mem.clone(), Silent, Silent, SHAPE);
         let taken = new.try_recv(&mut buf).unwrap();
@@ -754,5 +803,198 @@ mod tests {
         assert_eq!(requester.try_recv(first, &mut buf), Err(Miss::Skipped));
         assert_eq!(requester.try_recv(last, &mut buf), Ok(1));
         assert_eq!(buf[0], 9);
+    }
+
+    #[test]
+    fn a_second_reply_to_the_same_request_is_refused_and_writes_nothing() {
+        let (mut requester, mut responder) = ends();
+        let seq = requester.send(&[1]).unwrap();
+        let mut buf = [0; 16];
+        responder.try_recv(&mut buf).unwrap();
+        responder.reply(seq, &[7; 5]).unwrap();
+        assert_eq!(
+            responder.reply(seq, &[9; 5]),
+            Err(ReplyError::AlreadyReplied)
+        );
+        assert_eq!(requester.try_recv(seq, &mut buf), Ok(5));
+        assert_eq!(buf[..5], [7; 5], "the first reply, untouched");
+    }
+
+    #[test]
+    fn a_claimed_reply_slot_is_never_written_by_another() {
+        let (mut requester, mut responder) = ends();
+        let seq = requester.send(&[1]).unwrap();
+        let mut buf = [0; 16];
+        responder.try_recv(&mut buf).unwrap();
+        let slot = slot_of(seq.get(), SHAPE.depth);
+        // Another writer holds the claim.
+        let mem = responder.mem.clone();
+        let word = mem.cell(Cell::ReplyStamp(slot));
+        word.store(seqlock::BUSY, Ordering::Release);
+        assert_eq!(responder.reply(seq, &[9; 5]), Err(ReplyError::Busy));
+        assert_eq!(word.load(Ordering::Acquire), seqlock::BUSY, "left as found");
+        let mut payload = [0; 16];
+        responder.mem.read(Part::Reply(slot), &mut payload);
+        assert_eq!(payload, [0; 16], "no word of the slot was written");
+    }
+
+    #[test]
+    fn a_restart_frees_a_slot_an_old_responder_left_claimed() {
+        let (mut requester, mut old) = ends();
+        let seq = requester.send(&[1]).unwrap();
+        let mut buf = [0; 16];
+        old.try_recv(&mut buf).unwrap();
+        let slot = slot_of(seq.get(), SHAPE.depth);
+        old.mem
+            .cell(Cell::ReplyStamp(slot))
+            .store(seqlock::BUSY, Ordering::Release);
+        requester.restart();
+        let mut new = Responder::new(requester.mem.clone(), Silent, Silent, SHAPE);
+        let seq = requester.send(&[2]).unwrap();
+        new.try_recv(&mut buf).unwrap();
+        new.reply(seq, &[5]).unwrap();
+        assert_eq!(requester.try_recv(seq, &mut buf), Ok(1));
+        assert_eq!(buf[0], 5);
+    }
+
+    #[test]
+    fn a_reply_after_a_restart_between_the_check_and_the_claim_gives_the_slot_back() {
+        let (mut requester, mut old) = ends();
+        let seq = requester.send(&[1]).unwrap();
+        let mut buf = [0; 16];
+        old.try_recv(&mut buf).unwrap();
+        let slot = slot_of(seq.get(), SHAPE.depth);
+        // The old responder passed its epoch check, then the restart came: what the rest of
+        // `reply` does is the claim, which then sees the new epoch.
+        requester.restart();
+        let mem = old.mem.clone();
+        let word = mem.cell(Cell::ReplyStamp(slot));
+        let before = word.load(Ordering::Acquire);
+        assert!(seqlock::write_claim(word, before));
+        assert!(old.superseded());
+        seqlock::write_release(word, before);
+        assert_eq!(old.reply(seq, &[9]), Err(ReplyError::Superseded));
+        assert_eq!(word.load(Ordering::Acquire), before, "nothing was written");
+    }
+
+    #[test]
+    fn a_lap_is_counted_by_the_requester_that_made_it() {
+        let (mut requester, mut responder) = ends();
+        let mut buf = [0; 16];
+        // Eight sends fill the ring; the ninth reuses the first slot while its request is
+        // unanswered.
+        for i in 0..8 {
+            requester.send(&[i]).unwrap();
+        }
+        assert_eq!(requester.counts().overwritten, 0);
+        let ninth = requester.send(&[8]).unwrap();
+        assert_eq!(requester.counts().overwritten, 1);
+        // Answered requests are not lost to the ring.
+        let taken = responder.try_recv(&mut buf).unwrap();
+        assert_eq!(taken.seq, ninth, "the responder takes the newest");
+        responder.reply(taken.seq, &[1]).unwrap();
+        requester.send(&[9]).unwrap();
+        assert_eq!(
+            requester.counts().overwritten,
+            1,
+            "the request in the next slot was passed over by the answer to a later one"
+        );
+    }
+
+    /// A peer that keeps notifying: every wait answers at once, and counts itself.
+    #[derive(Clone)]
+    struct Chatty(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Listen for Chatty {
+        fn wait(&self, _deadline: Instant) -> Wake {
+            assert!(self.0.fetch_add(1, Ordering::Relaxed) < 1000, "never ends");
+            Wake::Notified
+        }
+    }
+
+    impl Notify for Chatty {
+        fn notify(&self) {}
+    }
+
+    #[test]
+    fn a_deadline_already_past_never_reaches_the_listener_whatever_the_peer_does() {
+        let waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mem = Words::new();
+        let mut requester = Requester::new(
+            mem.clone(),
+            Chatty(waits.clone()),
+            Chatty(waits.clone()),
+            SHAPE,
+        );
+        let mut responder =
+            Responder::new(mem, Chatty(waits.clone()), Chatty(waits.clone()), SHAPE);
+        let seq = requester.send(&[1]).unwrap();
+        let past = Instant::now();
+        let mut buf = [0; 16];
+        assert_eq!(
+            requester.recv_deadline(seq, past, &mut buf),
+            Err(Miss::NotYet)
+        );
+        let _ = responder.try_recv(&mut buf).unwrap();
+        assert_eq!(
+            responder.recv_deadline(past, &mut buf),
+            Err(Idle::NotYet),
+            "nothing newer"
+        );
+        assert_eq!(
+            waits.load(Ordering::Relaxed),
+            0,
+            "a deadline that is past makes no call into the notification layer, hence no system call"
+        );
+    }
+
+    /// A fixed-seed xorshift, for words that are not the ones the protocol expects.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_peer_that_scribbles_every_word_cannot_panic_either_end() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for round in 0..300 {
+            let (mut requester, mut responder) = ends();
+            let mut buf = [0; 16];
+            for step in 0..6 {
+                // The peer rewrites some of the words (heads, stamps, lengths, epoch, gone words,
+                // payload) with anything; some rounds keep valid-looking stamps.
+                let mem = requester.mem().clone();
+                for word in mem.0.0.iter().chain(mem.0.1.iter()) {
+                    match rng.next() % 5 {
+                        0 => word.store(rng.next(), Ordering::Relaxed),
+                        1 => word.store(u64::MAX, Ordering::Relaxed),
+                        2 => word.store(
+                            stamp(rng.next() as u32, rng.next() as u32),
+                            Ordering::Relaxed,
+                        ),
+                        _ => {}
+                    }
+                }
+                let seq = Seq(rng.next() as u32);
+                // None of these may panic or loop: every result is one of the named ones.
+                let _ = requester.send(&[round as u8; 7]);
+                let _ = requester.try_recv(seq, &mut buf);
+                let _ = requester.recv_deadline(seq, now(), &mut buf);
+                let _ = responder.try_recv(&mut buf);
+                let _ = responder.recv_deadline(now(), &mut buf);
+                let _ = responder.reply(seq, &[step; 9]);
+                if step == 3 {
+                    requester.restart();
+                }
+                let counts = requester.counts();
+                let _ = (counts.late, counts.skipped, counts.torn, counts.stale);
+            }
+        }
     }
 }

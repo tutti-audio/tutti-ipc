@@ -7,4 +7,7 @@ instead of being a future. No allocation, no lock; a deadline already past makes
 
 See the [crate docs](https://docs.rs/tutti-ipc-notify). Part of [tutti-ipc](../..).
 
-Licensed under MIT OR Apache-2.0.
+## Licence
+
+Licensed under either of [Apache License, Version 2.0](../../LICENSE-APACHE) or
+[MIT license](../../LICENSE-MIT) at your option.

@@ -6,4 +6,7 @@ sides check and access only through atomics and by-value copies. Linux (sealed `
 
 See the [crate docs](https://docs.rs/tutti-ipc-shm). Part of [tutti-ipc](../..).
 
-Licensed under MIT OR Apache-2.0.
+## Licence
+
+Licensed under either of [Apache License, Version 2.0](../../LICENSE-APACHE) or
+[MIT license](../../LICENSE-MIT) at your option.

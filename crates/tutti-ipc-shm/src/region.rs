@@ -4,17 +4,17 @@ use std::fmt;
 use std::ops::Deref;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::error::{CreateError, OpenError, RangeError, ShareError};
 use crate::handle::Handle;
+use crate::share::Share;
 use crate::sys;
 
-/// Bytes of header before the payload: magic, version, header length, layout, payload length.
+/// Bytes of header before the payload: magic, version, layout, payload length.
 const HEADER: usize = 64;
 const MAGIC_AT: usize = 0;
 const VERSION_AT: usize = 8;
-const HEADER_LEN_AT: usize = 12;
 const LAYOUT_AT: usize = 16;
 const LEN_AT: usize = 24;
 
@@ -50,7 +50,8 @@ struct Inner {
 /// Both processes map the whole region. A byte of it can be written by the other process at any
 /// moment, so the region offers no `&[u8]` and no `&mut [u8]`: it offers atomic cells
 /// ([`atomic_u32`](Region::atomic_u32), [`atomic_u64`](Region::atomic_u64)) and copies
-/// ([`read`](Region::read), [`write`](Region::write)) made with relaxed atomic loads and stores,
+/// ([`read`](Region::read), [`write`](Region::write)) made with relaxed atomic loads and stores of
+/// whole 8-byte words,
 /// which a racing write can tear but never makes undefined. A protocol over the cells (a sequence
 /// number checked before and after a copy, say) says which copies to trust.
 ///
@@ -66,8 +67,8 @@ struct Inner {
 ///   sized once. It cannot be sealed. Whether a peer can truncate it afterwards is answered by
 ///   the `macos_truncate` test in this crate: a second `ftruncate` of a POSIX shared memory
 ///   object is refused with `EINVAL`, so the size a peer sees cannot change.
-/// - Windows: an unnamed pagefile-backed section, which cannot shrink. Its handle is marked
-///   inheritable by [`share_with`](Region::share_with) and stays inheritable.
+/// - Windows: an unnamed pagefile-backed section, which cannot shrink. Nothing is inherited:
+///   [`Share::handle`] duplicates the handle into the one child it is for.
 ///
 /// ```
 /// use tutti_ipc_shm::{Format, Region};
@@ -111,7 +112,6 @@ impl Region {
         let (object, mapping) = sys::create_object(size)?;
         debug_assert!(mapping.len() >= size);
         header_u32(&mapping, VERSION_AT).store(format.version, Ordering::Relaxed);
-        header_u32(&mapping, HEADER_LEN_AT).store(HEADER as u32, Ordering::Relaxed);
         header_u64(&mapping, LAYOUT_AT).store(format.layout, Ordering::Relaxed);
         header_u64(&mapping, LEN_AT).store(len as u64, Ordering::Relaxed);
         header_u64(&mapping, MAGIC_AT).store(u64::from_ne_bytes(format.magic), Ordering::Release);
@@ -139,7 +139,7 @@ impl Region {
     /// [`OpenError::NotSealed`] on Linux for an object that can still shrink;
     /// [`OpenError::BadHandle`] and [`OpenError::Io`] when `handle` is not a mappable object.
     pub fn open(handle: Handle, format: &Format) -> Result<Region, OpenError> {
-        let raw = handle.get().ok_or(OpenError::BadHandle(u64::MAX))?;
+        let raw = handle.get();
         let (object, mapping) = sys::open_object(raw).map_err(|error| match error {
             sys::ObjectError::Io(error) => OpenError::Io(error),
             sys::ObjectError::BadHandle(raw) => OpenError::BadHandle(raw),
@@ -192,20 +192,19 @@ impl Region {
         })
     }
 
-    /// Arranges for the child that `command` spawns to inherit this region, and returns the
-    /// [`Handle`] to give the child (as an argument or a variable) for [`Region::open`].
+    /// Arranges for the child that `command` spawns to receive this region, and returns the
+    /// [`Share`] to finish after the spawn: [`Share::handle`] gives the number to send the child
+    /// for [`Region::open`].
     ///
-    /// Call it before `command.spawn()` and keep the region alive until the spawn returns. On
-    /// Unix the child gets the descriptor at the same number (the call adds a `pre_exec` step to
-    /// `command`; every other descriptor stays close-on-exec). On Windows the section's handle is
-    /// marked inheritable and stays so, and std's `Command` spawns with handle inheritance on, so
-    /// any child spawned while the region lives inherits it.
+    /// On Unix the child inherits the descriptor at the same number (the call adds a `pre_exec`
+    /// step to `command`, which owns what keeps the descriptor open; every other descriptor stays
+    /// close-on-exec). On Windows nothing is inherited; see [`Share`].
     ///
     /// # Errors
     ///
-    /// [`ShareError::Io`] when the system refuses to mark the handle inheritable.
-    pub fn share_with(&self, command: &mut Command) -> Result<Handle, ShareError> {
-        Ok(Handle::new(sys::share_with(&self.inner.object, command)?))
+    /// [`ShareError::Io`] when the system refuses.
+    pub fn share_with(&self, command: &mut Command) -> Result<Share, ShareError> {
+        Ok(Share::new(sys::share_with(&self.inner.object, command)?))
     }
 
     /// Returns the payload length in bytes.
@@ -248,66 +247,63 @@ impl Region {
         })
     }
 
-    /// Copies `buf.len()` bytes starting at `offset` into `buf`.
+    /// Copies `buf.len()` bytes starting at `offset` into `buf`, as relaxed atomic loads of whole
+    /// 8-byte words.
     ///
-    /// The copy is made with relaxed atomic loads (8 bytes at a time where aligned), so a peer
-    /// writing the same bytes can make it return a mix of old and new words but never undefined
-    /// behaviour. Trust the bytes only under a protocol that checks them, such as a sequence
-    /// number read before and after.
+    /// A peer writing the same words can make the copy a mix of old and new words but never
+    /// undefined behaviour. Trust the bytes only under a protocol that checks them, such as a
+    /// sequence number read before and after. The one access width is a word, so that a copy and a
+    /// peer's copy of the same bytes never overlap at different widths; a caller with a length
+    /// that is not a multiple of 8 copies the words and trims.
     ///
     /// # Errors
     ///
-    /// [`RangeError::OutOfRange`] when the range is not inside the payload.
+    /// [`RangeError::OutOfRange`] when the range is not inside the payload;
+    /// [`RangeError::Misaligned`] when `offset` is not a multiple of 8;
+    /// [`RangeError::NotWords`] when `buf.len()` is not.
     pub fn read(&self, offset: usize, buf: &mut [u8]) -> Result<(), RangeError> {
-        let src = self.range(offset, buf.len())?;
-        let mut i = 0;
-        while i < buf.len() {
-            // SAFETY: `src + i` is inside the payload (checked by `range`) and alive for `&self`;
-            // the loads are atomic, with the alignment the chunk size needs checked below.
-            unsafe {
-                let at = src.add(i);
-                if buf.len() - i >= 8 && at.align_offset(8) == 0 {
-                    let word = AtomicU64::from_ptr(at.cast()).load(Ordering::Relaxed);
-                    buf[i..i + 8].copy_from_slice(&word.to_ne_bytes());
-                    i += 8;
-                } else {
-                    buf[i] = AtomicU8::from_ptr(at).load(Ordering::Relaxed);
-                    i += 1;
-                }
-            }
+        let src = self.words(offset, buf.len())?;
+        for (i, chunk) in buf.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            // SAFETY: `words` checked that `offset .. offset + buf.len()` is inside the payload and
+            // 8-aligned, and the mapping lives for `&self`; the load is atomic.
+            let word =
+                unsafe { AtomicU64::from_ptr(src.add(i * 8).cast()).load(Ordering::Relaxed) };
+            *chunk = word.to_ne_bytes();
         }
         Ok(())
     }
 
-    /// Copies `data` into the region starting at `offset`, with relaxed atomic stores (8 bytes at
-    /// a time where aligned).
+    /// Copies `data` into the region starting at `offset`, as relaxed atomic stores of whole 8-byte
+    /// words.
     ///
     /// A peer reading the same bytes may see a mix of old and new words; publish the write with a
     /// release store to a sequence number the peer checks.
     ///
     /// # Errors
     ///
-    /// [`RangeError::OutOfRange`] when the range is not inside the payload.
+    /// As [`read`](Region::read).
     pub fn write(&self, offset: usize, data: &[u8]) -> Result<(), RangeError> {
-        let dst = self.range(offset, data.len())?;
-        let mut i = 0;
-        while i < data.len() {
-            // SAFETY: as in `read`: in range, alive, atomic, aligned for the chunk size.
+        let dst = self.words(offset, data.len())?;
+        for (i, chunk) in data.as_chunks::<8>().0.iter().enumerate() {
+            // SAFETY: as in `read`.
             unsafe {
-                let at = dst.add(i);
-                if data.len() - i >= 8 && at.align_offset(8) == 0 {
-                    let mut word = [0; 8];
-                    word.copy_from_slice(&data[i..i + 8]);
-                    AtomicU64::from_ptr(at.cast())
-                        .store(u64::from_ne_bytes(word), Ordering::Relaxed);
-                    i += 8;
-                } else {
-                    AtomicU8::from_ptr(at).store(data[i], Ordering::Relaxed);
-                    i += 1;
-                }
+                AtomicU64::from_ptr(dst.add(i * 8).cast())
+                    .store(u64::from_ne_bytes(*chunk), Ordering::Relaxed);
             }
         }
         Ok(())
+    }
+
+    /// The address of payload byte `offset`, after checking the range is inside and made of whole,
+    /// aligned words.
+    fn words(&self, offset: usize, len: usize) -> Result<*mut u8, RangeError> {
+        if !offset.is_multiple_of(8) {
+            return Err(RangeError::Misaligned { offset, align: 8 });
+        }
+        if !len.is_multiple_of(8) {
+            return Err(RangeError::NotWords { len });
+        }
+        self.range(offset, len)
     }
 
     /// The address of payload byte `offset`, after checking `offset .. offset + len` is inside.
@@ -354,11 +350,30 @@ fn header_u64(mapping: &sys::Mapping, at: usize) -> &AtomicU64 {
     unsafe { AtomicU64::from_ptr(mapping.as_ptr().add(at).cast()) }
 }
 
+#[cfg(unix)]
+impl std::os::fd::AsFd for Region {
+    /// The descriptor of the memory object, for a caller that needs to hand it on by other means.
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&*self.inner.object.0)
+    }
+}
+
+#[cfg(windows)]
+impl std::os::windows::io::AsHandle for Region {
+    /// The handle of the section.
+    fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        std::os::windows::io::AsHandle::as_handle(&*self.inner.object.0)
+    }
+}
+
 macro_rules! shared_cell {
     ($name:ident, $atomic:ty, $what:literal) => {
         #[doc = concat!("A ", $what, " atomic in a [`Region`]: dereferences to [`", stringify!($atomic), "`].")]
         ///
-        /// A clone keeps the mapping alive, so the cell is valid for as long as it exists.
+        /// An owning pointer to one cell, as an `Arc` of the atomic would be: it keeps the mapping
+        /// alive, so the cell is valid for as long as the pointer or a clone of it exists, and it
+        /// dereferences to the atomic (the `Deref` is the smart pointer's, with the cell as its
+        /// only target).
         #[derive(Clone)]
         pub struct $name {
             _region: Arc<Inner>,
@@ -393,3 +408,96 @@ macro_rules! shared_cell {
 
 shared_cell!(SharedU32, AtomicU32, "32-bit");
 shared_cell!(SharedU64, AtomicU64, "64-bit");
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::fd::{AsFd, AsRawFd};
+
+    use super::*;
+
+    const FORMAT: Format = Format {
+        magic: *b"hostile!",
+        version: 3,
+        layout: 0x55,
+    };
+
+    /// A fixed-seed xorshift: the test needs numbers that are not the ones it expects.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn open_again(region: &Region) -> Result<Region, OpenError> {
+        Region::open(Handle::new(region.as_fd().as_raw_fd() as u64), &FORMAT)
+    }
+
+    /// A peer that scribbles the header: every field read from the other side is checked, and a
+    /// bad one is a named error, never a panic or a mapping longer than the object.
+    #[test]
+    fn a_scribbled_header_is_refused_by_name_or_bounded() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let region = Region::create(100, &FORMAT).unwrap();
+        let mapping = &region.inner.mapping;
+        let object_len = mapping.len();
+        for _ in 0..200 {
+            let junk = rng.next();
+            header_u64(mapping, MAGIC_AT).store(junk, Ordering::Relaxed);
+            if junk != u64::from_ne_bytes(FORMAT.magic) {
+                assert!(matches!(open_again(&region), Err(OpenError::BadMagic)));
+            }
+            header_u64(mapping, MAGIC_AT)
+                .store(u64::from_ne_bytes(FORMAT.magic), Ordering::Relaxed);
+
+            let version = (rng.next() as u32) | 4;
+            header_u32(mapping, VERSION_AT).store(version, Ordering::Relaxed);
+            assert!(matches!(
+                open_again(&region),
+                Err(OpenError::Version { ours: 3, theirs }) if theirs == version
+            ));
+            header_u32(mapping, VERSION_AT).store(3, Ordering::Relaxed);
+
+            let layout = rng.next() | 0x100;
+            header_u64(mapping, LAYOUT_AT).store(layout, Ordering::Relaxed);
+            assert!(matches!(open_again(&region), Err(OpenError::Layout { .. })));
+            header_u64(mapping, LAYOUT_AT).store(0x55, Ordering::Relaxed);
+
+            let len = rng.next();
+            header_u64(mapping, LEN_AT).store(len, Ordering::Relaxed);
+            match open_again(&region) {
+                Ok(opened) => {
+                    assert!(opened.len() as u64 == len && len as usize + HEADER <= object_len)
+                }
+                Err(OpenError::TooSmall { actual, .. }) => assert_eq!(actual, object_len),
+                Err(other) => panic!("{other:?}"),
+            }
+            header_u64(mapping, LEN_AT).store(100, Ordering::Relaxed);
+        }
+        assert!(open_again(&region).is_ok(), "the restored header opens");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_object_shorter_than_a_header_is_too_small() {
+        use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
+        let fd = memfd_create(
+            "tutti-ipc-test",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )
+        .unwrap();
+        ftruncate(&fd, 8).unwrap();
+        fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW).unwrap();
+        assert!(matches!(
+            Region::open(Handle::new(fd.as_raw_fd() as u64), &FORMAT),
+            Err(OpenError::TooSmall {
+                needed: HEADER,
+                actual: 8
+            })
+        ));
+    }
+}
