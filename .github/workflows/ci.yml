@@ -1,0 +1,84 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Format, lints, docs, and the lints for the two systems this runner is not.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # Installs the toolchain and components `rust-toolchain.toml` pins (rustup 1.28 and later).
+      - run: rustup toolchain install
+      - run: rustup target add aarch64-apple-darwin x86_64-pc-windows-msvc
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # The tests on every system the crates support: Linux on both architectures, macOS and Windows.
+  # The two-process tests spawn their own test binary, so they are `harness = false` and run
+  # with `cargo test`.
+  test:
+    name: tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: cargo test --workspace --locked
+
+  # The loom models of the doorbell's word protocol and the exchange's slot protocol, run over the
+  # shipped code. `--cfg loom` changes what the code and the lints see, and no other job compiles it.
+  loom:
+    runs-on: ubuntu-latest
+    # A model that stops terminating fails here.
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: --cfg loom
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: cargo clippy --locked -p tutti-ipc-doorbell -p tutti-ipc-exchange --lib --tests -- -D warnings
+      - run: |
+          LOOM_MAX_PREEMPTIONS=3 cargo test --locked -p tutti-ipc-doorbell --release --lib
+          LOOM_MAX_PREEMPTIONS=3 cargo test --locked -p tutti-ipc-exchange --release --lib
+
+  # Licences, advisories, bans and sources of the dependency tree, from deny.toml.
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - run: cargo deny check
+
+  # The one job a branch rule requires: it fails when any job above did not succeed.
+  result:
+    name: CI result
+    if: always()
+    needs: [check, test, loom, deny]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          test "${{ needs.check.result }}" = success
+          test "${{ needs.test.result }}" = success
+          test "${{ needs.loom.result }}" = success
+          test "${{ needs.deny.result }}" = success

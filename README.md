@@ -1,0 +1,40 @@
+# tutti-ipc
+
+[![CI](https://github.com/tutti-audio/tutti-ipc/actions/workflows/ci.yml/badge.svg)](https://github.com/tutti-audio/tutti-ipc/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](Cargo.toml)
+
+Shared memory between a parent and a child process, a doorbell that wakes the other side, and a
+request and reply with a deadline built on both. Linux, macOS 15 and later, and Windows. The crates
+know nothing about plugins or audio; they are meant for code that must not wait longer than a
+deadline, such as an audio callback talking to another process.
+
+| Crate | What it is |
+|---|---|
+| [`tutti-ipc-shm`](crates/tutti-ipc-shm) | `Region`: an anonymous region the parent creates and shares by handle inheritance (sealed `memfd`, an unlinked POSIX shm object, an unnamed pagefile section), a checked header, access through atomics and by-value copies. |
+| [`tutti-ipc-doorbell`](crates/tutti-ipc-doorbell) | `Doorbell`: `ring` and `wait_timeout`/`wait_deadline` on a word of a region (futex, `os_sync_wait_on_address`, an event). A level: two rings before a wait are one wake. No allocation, no lock. |
+| [`tutti-ipc-exchange`](crates/tutti-ipc-exchange) | `Requester` and `Responder`: `send`, `try_recv`, `recv_timeout`, `recv_deadline` over a ring of slots with wrapping sequence numbers, late replies counted, a responder that moved on answered at once, and a restart epoch. |
+
+```rust
+use std::time::Duration;
+use tutti_ipc_exchange::{Layout, channel};
+
+// Both ends in one process, as `mpsc::channel` makes a channel.
+let (mut requester, mut responder) = channel(Layout::new(16, 16, 8)?)?;
+
+let seq = requester.send(b"hello")?;                       // a request for the responder
+// ... the responder takes it with `recv_timeout` and answers with `reply` ...
+let mut reply = [0; 16];
+match requester.recv_timeout(seq, Duration::from_millis(5), &mut reply) {
+    Ok(n) => println!("{:?}", &reply[..n]),
+    Err(late) => println!("no reply in time: {late}"),    // Timeout, Skipped or Disconnected
+}
+```
+
+For two processes, make the `Requester` with `Requester::create`, give the child
+`requester.share_with(&mut command)?.to_string()` as an argument, and open the other end there with
+`Responder::open(arg.parse()?, layout)`.
+
+## Licence
+
+Licensed under either of MIT or Apache-2.0 at your option.

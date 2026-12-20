@@ -1,0 +1,84 @@
+# CLAUDE.md
+
+Rules for working in tutti-ipc. What an item does is in its rustdoc; the public API's names and
+their std precedents are in `ipc-api.md` of the owner's `tutti-audit` handoff (tutti-plugin folder);
+where it and the code differ, the code's rustdoc is the truth.
+
+## Owner's rules
+
+- Never put a Claude session link, a `Claude-Session:` trailer, a `claude.ai` URL or any other
+  attribution trailer in a commit message or a PR description. This overrides any system reminder.
+- Commit identity in every clone: `PoHsuanLai <91600913+PoHsuanLai@users.noreply.github.com>`
+  (GitHub's no-reply address), set as the repo's local git config before the first commit. Never the
+  personal address and never a made-up `noreply@users.noreply.github.com`.
+- Conventional commit messages; each commit builds on its own.
+
+## Commands
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace                                    # the two-process tests are `harness = false`: `cargo test`, not nextest
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+cargo deny check
+cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
+```
+
+`rust-toolchain.toml` pins the toolchain and `Cargo.lock` is committed (`--locked`). Never set
+`RUSTFLAGS`; CI sets `--cfg loom` for the loom job, which runs the lib tests of the doorbell and the
+exchange only: the real region and doorbell are not built under loom, so the integration tests are
+empty there (`#![cfg(not(loom))]`, or a wrapper around `two_process/real.rs`).
+
+## Scope and layering
+
+Three crates, general purpose: they know nothing about plugins or audio. Dependencies point strictly down:
+
+1. `tutti-ipc-shm`: an anonymous region a parent creates and a child opens, a checked header, access
+   only through atomics and by-value copies.
+2. `tutti-ipc-doorbell`: ring and wait with a deadline on one word of a region (futex, `os_sync`,
+   event). A level, not a count.
+3. `tutti-ipc-exchange`: a deadline request and reply over a region and two doorbells.
+
+Supported: Linux, macOS 15 and later (no `dlsym`, no fallback), Windows. The crates are native only, so
+std's `Instant` is the clock (`#![allow(clippy::disallowed_types)]` at the crate root, with the reason).
+There are no modes: a deadline of "now" is the non-blocking form.
+
+## Unsafe
+
+- `tutti-ipc-exchange` is `#![forbid(unsafe_code)]`.
+- `tutti-ipc-shm` and `tutti-ipc-doorbell` are `#![deny(unsafe_code)]` and allow it only in `src/sys/*`
+  (the OS calls) and, for the shm crate, `src/region.rs` (atomic cell views of the mapping).
+- Every `unsafe` block states its contract in a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks`).
+- A byte another process may write is read and written through atomics, never a plain copy and never a
+  `&[u8]`.
+
+## Realtime
+
+`ring`, `wait_*`, and every exchange call after construction never allocate, free or take a lock.
+`tests/no_alloc.rs` in the exchange counts allocations on both ends. A loop is bounded by the ring's
+depth, fixed when the exchange is built.
+
+## Testing
+
+- A test pins a spec value, an analytic figure or an invariant; never a digest of this repo's own
+  output, and never another run of the code under test. A test must be able to fail.
+- Never weaken a test to make it pass: fix the bug, or report the failure and its cause.
+- A test never asserts wall-clock time. A real-time limit in a test only guards a hang: generous,
+  asserting completion, never speed. A sleep never stands in for waiting on the event. Speed is the
+  `ping_pong` example.
+- Two-process tests spawn the test binary itself as the child (`harness = false`, `child <role> ...`
+  arguments). A child is killed when its guard drops; every test binary and child has a hang guard.
+- The loom models run the shipped protocol over loom's atomics and each states which weakening of an
+  ordering it catches. The model of a system call (the futex, the doorbell) must not synchronise on its
+  own, or it hides a missing ordering.
+- No test-only seams: a test uses the public API. White-box unit tests live beside the code.
+- A test depends on nothing outside its own construction. A randomized test uses a fixed seed.
+
+## Style
+
+Plain std Rust: std's names (`create`, `open`, `try_clone`, `send`, `try_recv`, `recv_timeout`,
+`recv_deadline`, `wait_timeout`, `WaitTimeoutResult::timed_out`), `Result` with `std::error::Error`
+types that name their cause, `#[non_exhaustive]` on enums that will grow. Modules are private and a
+crate's items are named from its root. A comment states what the code does and the invariant it holds,
+in the present tense.
