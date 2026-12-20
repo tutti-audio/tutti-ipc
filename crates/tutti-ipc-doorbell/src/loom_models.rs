@@ -1,0 +1,168 @@
+//! Loom models of the word protocol, run with `--cfg loom` (CI's environment sets it). The system's
+//! sleep is replaced by a model of it:
+//!
+//! - `Blocking` is a futex: it sleeps only if the word still equals `expected`, checked under a
+//!   lock that `unpark` also takes. A wake the protocol fails to send is a deadlock, which loom
+//!   reports.
+//! - `Spurious` returns at once, as a futex may. Nothing in it synchronises, so only the word's
+//!   own orderings carry data between the threads, and a deadline that runs out is one more
+//!   interleaving.
+//!
+//! What each model catches, by the change that makes it fail:
+//!
+//! - `a_ring_wakes_a_parked_waiter`: a `ring` that stores `RUNG` and loads the old state in two
+//!   steps instead of one `swap` (a waiter that parks between them is never woken: deadlock); a
+//!   `ring` that skips `unpark` when the old state was `PARKED`; a `wait` that sleeps without first
+//!   announcing `PARKED`.
+//! - `a_consumed_ring_publishes_what_came_before_it`: `Release` weakened to `Relaxed` in `ring`'s
+//!   swap; `Acquire` weakened to `Relaxed` in `take` (a ring found on the way in or after a
+//!   sleep), in the swap after a failed announcement, or in the swap after a failed withdrawal: the
+//!   waiter returns `Woken` and reads the old payload.
+//! - `a_ring_is_delivered_exactly_once`: a withdrawal that is a plain `store(IDLE)` instead of a
+//!   compare-exchange (a ring that landed first is swallowed: neither wait returns `Woken`), and a
+//!   `take` that does not clear the word (the ring wakes twice).
+//! - `rings_are_never_lost_and_never_invented`: a `ring` that counts instead of setting a level
+//!   (more wakes than rings); a wait that leaves `RUNG` set after `Woken` (a later wait wakes for
+//!   a ring that was already consumed).
+
+use std::time::Duration;
+
+use loom::sync::{Arc, Condvar, Mutex};
+use loom::thread;
+
+use crate::protocol::{IDLE, Park, Waited, ring, wait};
+use crate::sync::{AtomicU32, Ordering};
+
+struct Blocking {
+    lock: Mutex<()>,
+    sleeper: Condvar,
+}
+
+impl Blocking {
+    fn new() -> Blocking {
+        Blocking {
+            lock: Mutex::new(()),
+            sleeper: Condvar::new(),
+        }
+    }
+}
+
+impl Park for Blocking {
+    fn park(&self, word: &AtomicU32, expected: u32, _timeout: Duration) {
+        let guard = self.lock.lock().unwrap();
+        if word.load(Ordering::Acquire) == expected {
+            let _guard = self.sleeper.wait(guard).unwrap();
+        }
+    }
+
+    fn unpark(&self, _word: &AtomicU32) {
+        let _guard = self.lock.lock().unwrap();
+        self.sleeper.notify_all();
+    }
+}
+
+struct Spurious;
+
+impl Park for Spurious {
+    fn park(&self, _word: &AtomicU32, _expected: u32, _timeout: Duration) {
+        thread::yield_now();
+    }
+
+    fn unpark(&self, _word: &AtomicU32) {}
+}
+
+/// A clock that allows `parks` sleeps and then reports the deadline passed.
+fn allow(parks: u32) -> impl FnMut() -> Option<Duration> {
+    let mut left = parks;
+    move || {
+        if left == 0 {
+            None
+        } else {
+            left -= 1;
+            Some(Duration::from_secs(1))
+        }
+    }
+}
+
+#[test]
+fn a_ring_wakes_a_parked_waiter() {
+    loom::model(|| {
+        let shared = Arc::new((Blocking::new(), AtomicU32::new(IDLE)));
+        let ringer = {
+            let shared = shared.clone();
+            thread::spawn(move || ring(&shared.0, &shared.1))
+        };
+        // Never out of time: the only way out is the ring, so a lost wake is a deadlock.
+        let waited = wait(&shared.0, &shared.1, || Some(Duration::from_secs(1)));
+        assert_eq!(waited, Waited::Woken);
+        ringer.join().unwrap();
+        assert_eq!(shared.1.load(Ordering::Relaxed), IDLE);
+    });
+}
+
+#[test]
+fn a_consumed_ring_publishes_what_came_before_it() {
+    loom::model(|| {
+        let shared = Arc::new((AtomicU32::new(IDLE), AtomicU32::new(0)));
+        let ringer = {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                shared.1.store(42, Ordering::Relaxed);
+                ring(&Spurious, &shared.0);
+            })
+        };
+        if wait(&Spurious, &shared.0, allow(2)) == Waited::Woken {
+            assert_eq!(shared.1.load(Ordering::Relaxed), 42);
+        }
+        ringer.join().unwrap();
+    });
+}
+
+#[test]
+fn a_ring_is_delivered_exactly_once() {
+    loom::model(|| {
+        let word = Arc::new(AtomicU32::new(IDLE));
+        let ringer = {
+            let word = word.clone();
+            thread::spawn(move || ring(&Spurious, &word))
+        };
+        let first = wait(&Spurious, &word, allow(1));
+        ringer.join().unwrap();
+        // The ring has happened. If the first wait missed it, this one gets it; if the first
+        // wait took it, this one finds nothing.
+        let second = wait(&Spurious, &word, || None);
+        let expected = if first == Waited::Woken {
+            (Waited::Woken, Waited::TimedOut)
+        } else {
+            (Waited::TimedOut, Waited::Woken)
+        };
+        assert_eq!((first, second), expected);
+        assert_eq!(word.load(Ordering::Relaxed), IDLE);
+    });
+}
+
+#[test]
+fn rings_are_never_lost_and_never_invented() {
+    loom::model(|| {
+        let word = Arc::new(AtomicU32::new(IDLE));
+        let ringer = {
+            let word = word.clone();
+            thread::spawn(move || {
+                ring(&Spurious, &word);
+                ring(&Spurious, &word);
+            })
+        };
+        let mut wakes = 0;
+        if wait(&Spurious, &word, allow(1)) == Waited::Woken {
+            wakes += 1;
+        }
+        ringer.join().unwrap();
+        while wait(&Spurious, &word, || None) == Waited::Woken {
+            wakes += 1;
+        }
+        // Two rings are one or two wakes (two if the first was taken before the second), never none
+        // and never more.
+        assert!((1..=2).contains(&wakes), "{wakes} wakes for two rings");
+        assert_eq!(word.load(Ordering::Relaxed), IDLE);
+    });
+}

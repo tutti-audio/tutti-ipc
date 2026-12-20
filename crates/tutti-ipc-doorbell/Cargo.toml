@@ -1,0 +1,39 @@
+[package]
+name = "tutti-ipc-doorbell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Cross-process doorbell: ring and wait with a deadline on a word in shared memory, without allocating or locking (futex, os_sync_wait_on_address, auto-reset event)"
+license.workspace = true
+repository.workspace = true
+exclude.workspace = true
+keywords = ["futex", "ipc", "shared-memory", "wake", "real-time"]
+readme = "README.md"
+categories = ["os", "concurrency"]
+
+[lints]
+workspace = true
+
+[dependencies]
+tutti-ipc-shm.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["thread"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
+[[test]]
+name = "two_process"
+harness = false
