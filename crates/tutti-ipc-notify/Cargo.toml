@@ -1,13 +1,13 @@
 [package]
-name = "tutti-ipc-doorbell"
+name = "tutti-ipc-notify"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Cross-process doorbell: ring and wait with a deadline on a word in shared memory, without allocating or locking (futex, os_sync_wait_on_address, auto-reset event)"
+description = "Cross-process notification: notify and wait with a deadline on a word in shared memory, without allocating or locking (futex, os_sync_wait_on_address, auto-reset event)"
 license.workspace = true
 repository.workspace = true
 exclude.workspace = true
-keywords = ["futex", "ipc", "shared-memory", "wake", "real-time"]
+keywords = ["futex", "ipc", "shared-memory", "notify", "real-time"]
 readme = "README.md"
 categories = ["os", "concurrency"]
 

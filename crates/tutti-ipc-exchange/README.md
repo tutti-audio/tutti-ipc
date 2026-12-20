@@ -1,7 +1,7 @@
 # tutti-ipc-exchange
 
 A request and reply between two processes against a deadline, over `tutti-ipc-shm` and
-`tutti-ipc-doorbell`: a ring of slots, wrapping sequence numbers, replies validated after the copy,
+`tutti-ipc-notify`: a ring of slots, wrapping sequence numbers, replies validated after the copy,
 late replies counted, a responder that moved on answered at once, and a restart epoch. `forbid(unsafe_code)`.
 
 See the [crate docs](https://docs.rs/tutti-ipc-exchange). Part of [tutti-ipc](../..).

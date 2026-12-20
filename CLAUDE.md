@@ -26,8 +26,8 @@ cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warni
 ```
 
 `rust-toolchain.toml` pins the toolchain and `Cargo.lock` is committed (`--locked`). Never set
-`RUSTFLAGS`; CI sets `--cfg loom` for the loom job, which runs the lib tests of the doorbell and the
-exchange only: the real region and doorbell are not built under loom, so the integration tests are
+`RUSTFLAGS`; CI sets `--cfg loom` for the loom job, which runs the lib tests of the notify crate and the
+exchange only: the real region and notifier are not built under loom, so the integration tests are
 empty there (`#![cfg(not(loom))]`, or a wrapper around `two_process/real.rs`).
 
 ## Scope and layering
@@ -36,9 +36,9 @@ Three crates, general purpose: they know nothing about plugins or audio. Depende
 
 1. `tutti-ipc-shm`: an anonymous region a parent creates and a child opens, a checked header, access
    only through atomics and by-value copies.
-2. `tutti-ipc-doorbell`: ring and wait with a deadline on one word of a region (futex, `os_sync`,
+2. `tutti-ipc-notify`: `Notifier::notify` and `Listener::wait_*` with a deadline on one word of a region (futex, `os_sync`,
    event). A level, not a count.
-3. `tutti-ipc-exchange`: a deadline request and reply over a region and two doorbells.
+3. `tutti-ipc-exchange`: a deadline request and reply over a region and two notification channels.
 
 Supported: Linux, macOS 15 and later (no `dlsym`, no fallback), Windows. The crates are native only, so
 std's `Instant` is the clock (`#![allow(clippy::disallowed_types)]` at the crate root, with the reason).
@@ -47,7 +47,7 @@ There are no modes: a deadline of "now" is the non-blocking form.
 ## Unsafe
 
 - `tutti-ipc-exchange` is `#![forbid(unsafe_code)]`.
-- `tutti-ipc-shm` and `tutti-ipc-doorbell` are `#![deny(unsafe_code)]` and allow it only in `src/sys/*`
+- `tutti-ipc-shm` and `tutti-ipc-notify` are `#![deny(unsafe_code)]` and allow it only in `src/sys/*`
   (the OS calls) and, for the shm crate, `src/region.rs` (atomic cell views of the mapping).
 - Every `unsafe` block states its contract in a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks`).
 - A byte another process may write is read and written through atomics, never a plain copy and never a
@@ -55,7 +55,7 @@ There are no modes: a deadline of "now" is the non-blocking form.
 
 ## Realtime
 
-`ring`, `wait_*`, and every exchange call after construction never allocate, free or take a lock.
+`notify`, `wait_*`, and every exchange call after construction never allocate, free or take a lock.
 `tests/no_alloc.rs` in the exchange counts allocations on both ends. A loop is bounded by the ring's
 depth, fixed when the exchange is built.
 
@@ -70,7 +70,7 @@ depth, fixed when the exchange is built.
 - Two-process tests spawn the test binary itself as the child (`harness = false`, `child <role> ...`
   arguments). A child is killed when its guard drops; every test binary and child has a hang guard.
 - The loom models run the shipped protocol over loom's atomics and each states which weakening of an
-  ordering it catches. The model of a system call (the futex, the doorbell) must not synchronise on its
+  ordering it catches. The model of a system call (the futex, the notification) must not synchronise on its
   own, or it hides a missing ordering.
 - No test-only seams: a test uses the public API. White-box unit tests live beside the code.
 - A test depends on nothing outside its own construction. A randomized test uses a fixed seed.

@@ -37,4 +37,4 @@ thiserror = "2"
 loom = "0.7"
 
 tutti-ipc-shm = { version = "0.1.0", path = "crates/tutti-ipc-shm" }
-tutti-ipc-doorbell = { version = "0.1.0", path = "crates/tutti-ipc-doorbell" }
+tutti-ipc-notify = { version = "0.1.0", path = "crates/tutti-ipc-notify" }

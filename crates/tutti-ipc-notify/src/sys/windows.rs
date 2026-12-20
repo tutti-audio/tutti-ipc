@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::protocol::Park;
 
-/// The event the ringer sets while the waiter is parked.
+/// The event the notifier sets while the waiter is parked.
 #[derive(Debug)]
 pub(crate) struct Os(OwnedHandle);
 
@@ -93,7 +93,7 @@ impl Park for Os {
             .min(u128::from(INFINITE - 1)) as u32;
         // SAFETY: the handle is an open event owned by `self`. A signalled event, a timeout and an
         // error all mean "look at the word again", so the result is not used. An event left set by
-        // a ring that raced a timeout makes this return at once once: the caller's loop reads the
+        // a notification that raced a timeout makes this return at once once: the caller's loop reads the
         // word, finds it still parked and calls again.
         unsafe { WaitForSingleObject(self.0.as_raw_handle().cast(), millis) };
     }

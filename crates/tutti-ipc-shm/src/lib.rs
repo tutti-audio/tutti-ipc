@@ -10,7 +10,7 @@
 //! The crate knows nothing about what lives in the region. Another process may write any byte at
 //! any moment, so a region is read and written only through atomic cells ([`SharedU32`],
 //! [`SharedU64`]) and by-value copies of checked ranges ([`Region::read`], [`Region::write`]);
-//! there is no reference to shared bytes. The companion crates `tutti-ipc-doorbell` (wake a
+//! there is no reference to shared bytes. The companion crates `tutti-ipc-notify` (wake a
 //! peer) and `tutti-ipc-exchange` (request and reply) are built on it.
 //!
 //! Supported: Linux, macOS 15 and later, and Windows.

@@ -44,17 +44,20 @@ pub(crate) trait Mem {
     fn write(&self, part: Part, data: &[u8]);
 }
 
-/// The ends of a doorbell the protocol uses.
-pub(crate) trait Bell {
-    fn ring(&self);
+/// The notifying end of a notification channel the protocol uses.
+pub(crate) trait Notify {
+    fn notify(&self);
+}
 
-    /// Waits for a ring until `deadline`.
+/// The waiting end of a notification channel the protocol uses.
+pub(crate) trait Listen {
+    /// Waits for a notification until `deadline`.
     fn wait(&self, deadline: std::time::Instant) -> Wake;
 }
 
-/// How a [`Bell::wait`] ended.
+/// How a [`Listen::wait`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Wake {
-    Rung,
+    Notified,
     TimedOut,
 }

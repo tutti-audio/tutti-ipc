@@ -1,4 +1,4 @@
-//! The OS's sleep and wake on the doorbell's word. Every `unsafe` of the crate is in here.
+//! The OS's sleep and wake on the notification's word. Every `unsafe` of the crate is in here.
 
 #[cfg(target_os = "linux")]
 mod linux;

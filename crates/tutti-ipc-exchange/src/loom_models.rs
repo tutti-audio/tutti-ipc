@@ -1,9 +1,9 @@
 //! Loom models of the request and reply protocol, run with `--cfg loom` (CI's environment sets it)
 //! over the shipped `core` code with loom's atomics as the memory.
 //!
-//! The doorbell is modelled by a flag with `Relaxed` accesses that returns "rung" spuriously a few
-//! times and then "timed out": the real doorbell's own protocol is modelled in
-//! `tutti-ipc-doorbell`, and a model bell that synchronised would hide a missing ordering here.
+//! A notification channel is modelled by a flag with `Relaxed` accesses that answers "notified" spuriously a few
+//! times and then "timed out": the real notification protocol is modelled in
+//! `tutti-ipc-notify`, and a model channel that synchronised would hide a missing ordering here.
 //! Only the words and fences of the protocol carry data between the two threads. Payloads are 16
 //! bytes (two words) of one repeated byte, so a copy that mixes two writes is visible.
 //!
@@ -32,7 +32,7 @@ use loom::thread;
 
 use crate::core::{Idle, Miss, Requester, Responder};
 use crate::layout::Shape;
-use crate::mem::{Bell, Cell, Mem, Part, Wake};
+use crate::mem::{Cell, Listen, Mem, Notify, Part, Wake};
 use crate::sync::{AtomicU64, Ordering};
 
 const DEPTH: usize = 2;
@@ -103,32 +103,35 @@ impl Mem for Shared {
     }
 }
 
-struct BellState {
-    rung: AtomicU64,
-    /// Spurious "rung" answers left before the wait times out.
+struct ChannelState {
+    notified: AtomicU64,
+    /// Spurious "notified" answers left before the wait times out.
     spurious: AtomicU64,
 }
 
+/// Both ends of one model channel: a clone shares the state.
 #[derive(Clone)]
-struct ModelBell(Arc<BellState>);
+struct ModelChannel(Arc<ChannelState>);
 
-impl ModelBell {
-    fn new(spurious: u64) -> ModelBell {
-        ModelBell(Arc::new(BellState {
-            rung: AtomicU64::new(0),
+impl ModelChannel {
+    fn new(spurious: u64) -> ModelChannel {
+        ModelChannel(Arc::new(ChannelState {
+            notified: AtomicU64::new(0),
             spurious: AtomicU64::new(spurious),
         }))
     }
 }
 
-impl Bell for ModelBell {
-    fn ring(&self) {
-        self.0.rung.store(1, Ordering::Relaxed);
+impl Notify for ModelChannel {
+    fn notify(&self) {
+        self.0.notified.store(1, Ordering::Relaxed);
     }
+}
 
+impl Listen for ModelChannel {
     fn wait(&self, _deadline: Instant) -> Wake {
-        if self.0.rung.swap(0, Ordering::Relaxed) == 1 {
-            return Wake::Rung;
+        if self.0.notified.swap(0, Ordering::Relaxed) == 1 {
+            return Wake::Notified;
         }
         thread::yield_now();
         let left = self.0.spurious.load(Ordering::Relaxed);
@@ -136,20 +139,23 @@ impl Bell for ModelBell {
             return Wake::TimedOut;
         }
         self.0.spurious.store(left - 1, Ordering::Relaxed);
-        Wake::Rung
+        Wake::Notified
     }
 }
 
-/// The two ends over one set of words, with a doorbell each way.
-fn ends() -> (Requester<Shared, ModelBell>, Responder<Shared, ModelBell>) {
+/// The two ends over one set of words, with a notification channel each way.
+fn ends() -> (
+    Requester<Shared, ModelChannel, ModelChannel>,
+    Responder<Shared, ModelChannel, ModelChannel>,
+) {
     let mem = Shared::new();
-    let (request_bell, reply_bell) = (ModelBell::new(2), ModelBell::new(2));
-    let requester = Requester::new(mem.clone(), request_bell.clone(), reply_bell.clone(), SHAPE);
-    let responder = Responder::new(mem, request_bell, reply_bell, SHAPE);
+    let (request, reply) = (ModelChannel::new(2), ModelChannel::new(2));
+    let requester = Requester::new(mem.clone(), request.clone(), reply.clone(), SHAPE);
+    let responder = Responder::new(mem, request, reply, SHAPE);
     (requester, responder)
 }
 
-/// The model's deadline: the model bell ignores it.
+/// The model's deadline: the model channel ignores it.
 fn later() -> Instant {
     Instant::now() + Duration::from_secs(1)
 }

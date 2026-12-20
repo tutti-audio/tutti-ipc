@@ -16,7 +16,7 @@ workspace = true
 
 [dependencies]
 tutti-ipc-shm.workspace = true
-tutti-ipc-doorbell.workspace = true
+tutti-ipc-notify.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(loom)'.dependencies]

@@ -1,15 +1,15 @@
 use tutti_ipc_shm::Format;
 
 /// Bytes of header: seven cache lines (the epoch, the two heads, the two "gone" words and the two
-/// doorbell words), then one spare.
+/// notification words), then one spare.
 pub(crate) const HEADER: usize = 512;
 pub(crate) const EPOCH: usize = 0;
 pub(crate) const REQUEST_HEAD: usize = 64;
 pub(crate) const REPLY_HEAD: usize = 128;
 pub(crate) const REQUESTER_GONE: usize = 192;
 pub(crate) const RESPONDER_GONE: usize = 256;
-pub(crate) const REQUEST_BELL: usize = 320;
-pub(crate) const REPLY_BELL: usize = 384;
+pub(crate) const REQUEST_NOTIFY: usize = 320;
+pub(crate) const REPLY_NOTIFY: usize = 384;
 
 const MAGIC: [u8; 8] = *b"tuttixch";
 const VERSION: u32 = 1;

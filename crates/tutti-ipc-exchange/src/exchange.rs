@@ -3,7 +3,7 @@ use std::process::Command;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use tutti_ipc_doorbell::Doorbell;
+use tutti_ipc_notify::{self as notify, Listener, Notifier};
 use tutti_ipc_shm::{Handle, Region};
 
 use crate::core::{self, Idle, Miss};
@@ -11,18 +11,19 @@ use crate::error::{
     CreateError, OpenError, ParseHandlesError, RecvTimeoutError, ReplyError, SendError, ShareError,
     TryRecvError,
 };
-use crate::layout::{Layout, REPLY_BELL, REQUEST_BELL};
+use crate::layout::{Layout, REPLY_NOTIFY, REQUEST_NOTIFY};
 use crate::region_mem::RegionMem;
 use crate::types::{Request, RequesterCounters, ResponderCounters, Seq};
 
-/// What a child needs to open the exchange its parent made: the region and the two doorbells, as
-/// the numbers of the handles it inherited. Displays as `region:request bell:reply bell`; [`FromStr`]
+/// What a child needs to open the exchange its parent made: the region, the listening end of the
+/// request channel and the notifying end of the reply channel, as the numbers of the handles it
+/// inherited. Displays as `region:request listener:reply notifier`; [`FromStr`]
 /// reads it back, so it travels as an argument or an environment variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Handles {
     region: Handle,
-    request_bell: Handle,
-    reply_bell: Handle,
+    request_listener: Handle,
+    reply_notifier: Handle,
 }
 
 impl fmt::Display for Handles {
@@ -30,7 +31,7 @@ impl fmt::Display for Handles {
         write!(
             f,
             "{}:{}:{}",
-            self.region, self.request_bell, self.reply_bell
+            self.region, self.request_listener, self.reply_notifier
         )
     }
 }
@@ -40,15 +41,15 @@ impl FromStr for Handles {
 
     fn from_str(s: &str) -> Result<Handles, Self::Err> {
         let mut parts = s.split(':');
-        let (Some(region), Some(request_bell), Some(reply_bell), None) =
+        let (Some(region), Some(request_listener), Some(reply_notifier), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             return Err(ParseHandlesError::Parts);
         };
         Ok(Handles {
             region: region.parse()?,
-            request_bell: request_bell.parse()?,
-            reply_bell: reply_bell.parse()?,
+            request_listener: request_listener.parse()?,
+            reply_notifier: reply_notifier.parse()?,
         })
     }
 }
@@ -67,24 +68,30 @@ fn deadline_in(timeout: Duration) -> Instant {
 ///
 /// # Errors
 ///
-/// [`CreateError`] when the system refuses the shared memory or a doorbell.
+/// [`CreateError`] when the system refuses the shared memory or a notification channel.
 pub fn channel(layout: Layout) -> Result<(Requester, Responder), CreateError> {
     let region = Region::create(layout.region_len(), &layout.format())?;
-    let request_bell = Doorbell::create(region.atomic_u32(REQUEST_BELL)?)?;
-    let reply_bell = Doorbell::create(region.atomic_u32(REPLY_BELL)?)?;
+    let (request_notifier, request_listener) = notify::channel(region.atomic_u32(REQUEST_NOTIFY)?)?;
+    let (reply_notifier, reply_listener) = notify::channel(region.atomic_u32(REPLY_NOTIFY)?)?;
     let responder = core::Responder::new(
         RegionMem::new(region.clone(), layout)?,
-        request_bell.try_clone()?,
-        reply_bell.try_clone()?,
+        request_listener,
+        reply_notifier,
         layout.shape(),
     );
     let requester = core::Requester::new(
         RegionMem::new(region, layout)?,
-        request_bell,
-        reply_bell,
+        request_notifier,
+        reply_listener,
         layout.shape(),
     );
-    Ok((Requester { core: requester }, Responder { core: responder }))
+    Ok((
+        Requester {
+            core: requester,
+            child: None,
+        },
+        Responder { core: responder },
+    ))
 }
 
 /// The sending end: sends requests and collects their replies, each against a deadline.
@@ -118,27 +125,42 @@ pub fn channel(layout: Layout) -> Result<(Requester, Responder), CreateError> {
 /// None of these methods allocates or takes a lock.
 #[derive(Debug)]
 pub struct Requester {
-    core: core::Requester<RegionMem, Doorbell>,
+    core: core::Requester<RegionMem, Notifier, Listener>,
+    /// The ends the child opens, held until the requester is dropped so their handles stay valid
+    /// for the child to inherit; `None` for an exchange made by [`channel`].
+    child: Option<ChildEnds>,
+}
+
+/// The ends of the two notification channels that belong to the responder in a child process.
+#[derive(Debug)]
+struct ChildEnds {
+    request_listener: Listener,
+    reply_notifier: Notifier,
 }
 
 impl Requester {
-    /// Makes the exchange a child process will open the other end of: a region and two doorbells.
+    /// Makes the exchange a child process will open the other end of: a region and two notification channels.
     /// Share it with [`share_with`](Requester::share_with) before spawning the child.
     ///
     /// # Errors
     ///
-    /// [`CreateError`] when the system refuses the shared memory or a doorbell.
+    /// [`CreateError`] when the system refuses the shared memory or a notification channel.
     pub fn create(layout: Layout) -> Result<Requester, CreateError> {
         let region = Region::create(layout.region_len(), &layout.format())?;
-        let request_bell = Doorbell::create(region.atomic_u32(REQUEST_BELL)?)?;
-        let reply_bell = Doorbell::create(region.atomic_u32(REPLY_BELL)?)?;
+        let (request_notifier, request_listener) =
+            notify::channel(region.atomic_u32(REQUEST_NOTIFY)?)?;
+        let (reply_notifier, reply_listener) = notify::channel(region.atomic_u32(REPLY_NOTIFY)?)?;
         Ok(Requester {
             core: core::Requester::new(
                 RegionMem::new(region, layout)?,
-                request_bell,
-                reply_bell,
+                request_notifier,
+                reply_listener,
                 layout.shape(),
             ),
+            child: Some(ChildEnds {
+                request_listener,
+                reply_notifier,
+            }),
         })
     }
 
@@ -151,11 +173,13 @@ impl Requester {
     ///
     /// [`ShareError`] when the system refuses to make a handle inheritable.
     pub fn share_with(&self, command: &mut Command) -> Result<Handles, ShareError> {
-        let (request_bell, reply_bell) = self.core.bells();
+        let Some(child) = &self.child else {
+            return Err(ShareError::NotShareable);
+        };
         Ok(Handles {
             region: self.core.mem().region().share_with(command)?,
-            request_bell: request_bell.share_with(command)?,
-            reply_bell: reply_bell.share_with(command)?,
+            request_listener: child.request_listener.share_with(command)?,
+            reply_notifier: child.reply_notifier.share_with(command)?,
         })
     }
 
@@ -172,7 +196,7 @@ impl Requester {
         self.core.restart();
     }
 
-    /// Publishes `request` (at most [`Layout::request_len`] bytes) and rings the responder. Never
+    /// Publishes `request` (at most [`Layout::request_len`] bytes) and notifies the responder. Never
     /// waits. If the ring is full the oldest slot is reused: the reply to the request that was in
     /// it reads as [`Skipped`](RecvTimeoutError::Skipped).
     ///
@@ -253,7 +277,7 @@ impl Requester {
 /// None of these methods allocates or takes a lock.
 #[derive(Debug)]
 pub struct Responder {
-    core: core::Responder<RegionMem, Doorbell>,
+    core: core::Responder<RegionMem, Notifier, Listener>,
 }
 
 impl Responder {
@@ -266,13 +290,15 @@ impl Responder {
     /// [`OpenError`] when the handles are not an exchange of this layout.
     pub fn open(handles: Handles, layout: Layout) -> Result<Responder, OpenError> {
         let region = Region::open(handles.region, &layout.format())?;
-        let request_bell = Doorbell::open(region.atomic_u32(REQUEST_BELL)?, handles.request_bell)?;
-        let reply_bell = Doorbell::open(region.atomic_u32(REPLY_BELL)?, handles.reply_bell)?;
+        let request_listener =
+            Listener::open(region.atomic_u32(REQUEST_NOTIFY)?, handles.request_listener)?;
+        let reply_notifier =
+            Notifier::open(region.atomic_u32(REPLY_NOTIFY)?, handles.reply_notifier)?;
         Ok(Responder {
             core: core::Responder::new(
                 RegionMem::new(region, layout)?,
-                request_bell,
-                reply_bell,
+                request_listener,
+                reply_notifier,
                 layout.shape(),
             ),
         })
@@ -323,7 +349,7 @@ impl Responder {
             })
     }
 
-    /// Answers request `seq` with `reply` (at most [`Layout::reply_len`] bytes) and rings the
+    /// Answers request `seq` with `reply` (at most [`Layout::reply_len`] bytes) and notifies the
     /// requester. Never waits.
     ///
     /// # Errors

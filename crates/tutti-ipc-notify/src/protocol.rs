@@ -1,16 +1,16 @@
-//! The word protocol every OS shares: one `u32` in shared memory holds the doorbell's state, and
+//! The word protocol every OS shares: one `u32` in shared memory holds the notification's state, and
 //! the OS supplies only "sleep while the word is `PARKED`" and "wake the sleeper".
 //!
-//! States: `IDLE` (nothing rung, nobody sleeping), `RUNG` (a ring is pending), `PARKED` (the
-//! waiter is asleep or about to sleep). The ringer only ever stores `RUNG`; the waiter moves the
-//! word from `RUNG` to `IDLE` (consuming a ring) and between `IDLE` and `PARKED`. A ring is
-//! a level: ringing a `RUNG` word leaves it `RUNG`.
+//! States: `IDLE` (nothing notified, nobody sleeping), `NOTIFIED` (a notification is pending), `PARKED` (the
+//! waiter is asleep or about to sleep). The notifier only ever stores `NOTIFIED`; the waiter moves the
+//! word from `NOTIFIED` to `IDLE` (consuming a notification) and between `IDLE` and `PARKED`. A notification is
+//! a level: notifying a `NOTIFIED` word leaves it `NOTIFIED`.
 //!
-//! The orderings: a ring is a `Release` swap and every consuming operation is an `Acquire`
-//! read-modify-write of the word, so what the ringer wrote before the ring is visible to the
+//! The orderings: a notification is a `Release` swap and every consuming operation is an `Acquire`
+//! read-modify-write of the word, so what the notifier wrote before the notification is visible to the
 //! waiter after the wait returns `Woken`. The three states change only by read-modify-write on
-//! this one word, which is totally ordered, so a ring either lands before the waiter announces
-//! `PARKED` (the waiter's announcing compare-exchange fails and sees `RUNG`) or after (the ring's
+//! this one word, which is totally ordered, so a notification either lands before the waiter announces
+//! `PARKED` (the waiter's announcing compare-exchange fails and sees `NOTIFIED`) or after (the notification's
 //! swap returns `PARKED` and wakes the sleeper); the OS's "sleep only while the word is still
 //! `PARKED`" closes the gap between the announcement and the sleep. No `SeqCst` is needed.
 
@@ -19,7 +19,7 @@ use std::time::Duration;
 use crate::sync::{AtomicU32, Ordering};
 
 pub(crate) const IDLE: u32 = 0;
-pub(crate) const RUNG: u32 = 1;
+pub(crate) const NOTIFIED: u32 = 1;
 pub(crate) const PARKED: u32 = 2;
 
 /// What the OS provides: a futex-shaped sleep and wake on the word.
@@ -35,27 +35,27 @@ pub(crate) trait Park {
 /// How a wait ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Waited {
-    /// A ring was consumed.
+    /// A notification was consumed.
     Woken,
-    /// The deadline passed with no ring.
+    /// The deadline passed with no notification.
     TimedOut,
 }
 
-/// Rings: the next wait, or the one in progress, returns. Wait-free; a system call only when the
+/// Notifies: the next wait, or the one in progress, returns. Wait-free; a system call only when the
 /// waiter is parked.
-pub(crate) fn ring<P: Park>(os: &P, word: &AtomicU32) {
-    if word.swap(RUNG, Ordering::Release) == PARKED {
+pub(crate) fn notify<P: Park>(os: &P, word: &AtomicU32) {
+    if word.swap(NOTIFIED, Ordering::Release) == PARKED {
         os.unpark(word);
     }
 }
 
-/// Consumes a pending ring, if there is one.
+/// Consumes a pending notification, if there is one.
 fn take(word: &AtomicU32) -> bool {
-    word.compare_exchange(RUNG, IDLE, Ordering::Acquire, Ordering::Relaxed)
+    word.compare_exchange(NOTIFIED, IDLE, Ordering::Acquire, Ordering::Relaxed)
         .is_ok()
 }
 
-/// Waits for a ring. `remaining` answers how long is left (`None`: none, the deadline has
+/// Waits for a notification. `remaining` answers how long is left (`None`: none, the deadline has
 /// passed); it is called before each sleep, so a deadline already past makes no `park` call.
 pub(crate) fn wait<P: Park>(
     os: &P,
@@ -68,8 +68,8 @@ pub(crate) fn wait<P: Park>(
     let Some(mut left) = remaining() else {
         return Waited::TimedOut;
     };
-    // The word is `IDLE` here (only this thread leaves `RUNG`, and `take` found it not `RUNG`),
-    // unless a ring has landed since: then the announcement fails and the ring is ours.
+    // The word is `IDLE` here (only this thread leaves `NOTIFIED`, and `take` found it not `NOTIFIED`),
+    // unless a notification has landed since: then the announcement fails and the notification is ours.
     if word
         .compare_exchange(IDLE, PARKED, Ordering::Acquire, Ordering::Acquire)
         .is_err()
@@ -88,8 +88,8 @@ pub(crate) fn wait<P: Park>(
             None => break,
         }
     }
-    // Out of time. Withdraw the announcement; a ring that landed first is not lost: the failed
-    // exchange saw `RUNG`, which this swap consumes.
+    // Out of time. Withdraw the announcement; a notification that landed first is not lost: the failed
+    // exchange saw `NOTIFIED`, which this swap consumes.
     match word.compare_exchange(PARKED, IDLE, Ordering::Acquire, Ordering::Acquire) {
         Ok(_) => Waited::TimedOut,
         Err(_) => {
@@ -127,10 +127,10 @@ mod tests {
     }
 
     #[test]
-    fn two_rings_before_a_wait_are_one_wake() {
+    fn two_notifications_before_a_wait_are_one_wake() {
         let (os, word) = (Recorder::default(), AtomicU32::new(IDLE));
-        ring(&os, &word);
-        ring(&os, &word);
+        notify(&os, &word);
+        notify(&os, &word);
         assert_eq!(wait(&os, &word, expired), Waited::Woken);
         assert_eq!(wait(&os, &word, expired), Waited::TimedOut);
         assert_eq!(os.unparks.get(), 0, "no waiter was parked, so no wake call");
@@ -158,29 +158,29 @@ mod tests {
     }
 
     #[test]
-    fn a_ring_while_parked_wakes_and_is_consumed_once() {
+    fn a_notification_while_parked_wakes_and_is_consumed_once() {
         let (os, word) = (Recorder::default(), AtomicU32::new(PARKED));
-        ring(&os, &word);
+        notify(&os, &word);
         assert_eq!(os.unparks.get(), 1, "the waiter was parked");
-        assert_eq!(word.load(Ordering::Relaxed), RUNG);
+        assert_eq!(word.load(Ordering::Relaxed), NOTIFIED);
         assert_eq!(wait(&os, &word, expired), Waited::Woken);
         assert_eq!(word.load(Ordering::Relaxed), IDLE);
     }
 
     #[test]
-    fn a_ring_that_lands_during_the_last_park_is_not_lost() {
-        // The recorder's `park` stands in for the sleep: the ring arrives while "asleep".
-        struct RingsWhileParked;
-        impl Park for RingsWhileParked {
+    fn a_notification_that_lands_during_the_last_park_is_not_lost() {
+        // The recorder's `park` stands in for the sleep: the notification arrives while "asleep".
+        struct NotifiesWhileParked;
+        impl Park for NotifiesWhileParked {
             fn park(&self, word: &AtomicU32, expected: u32, _timeout: Duration) {
                 assert_eq!(word.load(Ordering::Relaxed), expected);
-                word.swap(RUNG, Ordering::Release);
+                word.swap(NOTIFIED, Ordering::Release);
             }
             fn unpark(&self, _word: &AtomicU32) {}
         }
         let word = AtomicU32::new(IDLE);
         assert_eq!(
-            wait(&RingsWhileParked, &word, || Some(Duration::from_secs(1))),
+            wait(&NotifiesWhileParked, &word, || Some(Duration::from_secs(1))),
             Waited::Woken
         );
         assert_eq!(word.load(Ordering::Relaxed), IDLE);

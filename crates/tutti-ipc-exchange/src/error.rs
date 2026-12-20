@@ -1,5 +1,3 @@
-use std::io;
-
 use tutti_ipc_shm::RangeError;
 
 /// Why [`Requester::send`](crate::Requester::send) refused a request.
@@ -86,12 +84,9 @@ pub enum CreateError {
     /// The shared memory region could not be created.
     #[error("creating the exchange's region failed")]
     Region(#[from] tutti_ipc_shm::CreateError),
-    /// A doorbell could not be created.
-    #[error("creating the exchange's doorbell failed")]
-    Doorbell(#[from] tutti_ipc_doorbell::CreateError),
-    /// The operating system refused to duplicate a doorbell for the other end.
-    #[error("duplicating the exchange's doorbell failed")]
-    Io(#[from] io::Error),
+    /// A notification channel could not be created.
+    #[error("creating the exchange's notification channel failed")]
+    Notify(#[from] tutti_ipc_notify::CreateError),
     /// The region is too small for the layout.
     #[error("the region is too small for the layout")]
     Range(#[from] RangeError),
@@ -104,9 +99,9 @@ pub enum OpenError {
     /// The region was refused: not an exchange, another layout, or not what the handle names.
     #[error("opening the exchange's region failed")]
     Region(#[from] tutti_ipc_shm::OpenError),
-    /// A doorbell was refused.
-    #[error("opening the exchange's doorbell failed")]
-    Doorbell(#[from] tutti_ipc_doorbell::OpenError),
+    /// A notification end was refused.
+    #[error("opening the exchange's notification end failed")]
+    Notify(#[from] tutti_ipc_notify::OpenError),
     /// The region is too small for the layout.
     #[error("the region is too small for the layout")]
     Range(#[from] RangeError),
@@ -119,9 +114,14 @@ pub enum ShareError {
     /// The region could not be shared.
     #[error("sharing the exchange's region failed")]
     Region(#[from] tutti_ipc_shm::ShareError),
-    /// A doorbell could not be shared.
-    #[error("sharing the exchange's doorbell failed")]
-    Doorbell(#[from] tutti_ipc_doorbell::ShareError),
+    /// A notification end could not be shared.
+    #[error("sharing the exchange's notification end failed")]
+    Notify(#[from] tutti_ipc_notify::ShareError),
+    /// The requester came from [`channel`](crate::channel), whose responder is in this process:
+    /// there is no end to give a child. Make the exchange with
+    /// [`Requester::create`](crate::Requester::create).
+    #[error("this exchange's responder is in this process, so it cannot be shared")]
+    NotShareable,
 }
 
 /// Why text is not a [`Handles`](crate::Handles).

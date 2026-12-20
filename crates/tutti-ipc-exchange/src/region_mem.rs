@@ -1,11 +1,11 @@
 //! The protocol's memory over a [`Region`]: every word resolved once, when the exchange is built,
 //! so the calls that follow are loads and stores with no lookup and no allocation.
 
-use tutti_ipc_doorbell::Doorbell;
+use tutti_ipc_notify::{Listener, Notifier};
 use tutti_ipc_shm::{RangeError, Region, SharedU64};
 
 use crate::layout::{EPOCH, Layout, REPLY_HEAD, REQUEST_HEAD, REQUESTER_GONE, RESPONDER_GONE};
-use crate::mem::{Bell, Cell, Mem, Part, Wake};
+use crate::mem::{Cell, Listen, Mem, Notify, Part, Wake};
 use crate::sync::AtomicU64;
 
 #[derive(Debug)]
@@ -99,16 +99,18 @@ impl Mem for RegionMem {
     }
 }
 
-impl Bell for Doorbell {
-    fn ring(&self) {
-        Doorbell::ring(self);
+impl Notify for Notifier {
+    fn notify(&self) {
+        Notifier::notify(self);
     }
+}
 
+impl Listen for Listener {
     fn wait(&self, deadline: std::time::Instant) -> Wake {
         if self.wait_deadline(deadline).timed_out() {
             Wake::TimedOut
         } else {
-            Wake::Rung
+            Wake::Notified
         }
     }
 }

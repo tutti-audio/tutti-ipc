@@ -4,7 +4,7 @@
 //! [`reply`](Responder::reply); the requester asks for the reply by its [`Seq`] with
 //! [`try_recv`](Requester::try_recv), [`recv_timeout`](Requester::recv_timeout) or
 //! [`recv_deadline`](Requester::recv_deadline), as it would from an `mpsc` channel. The two ends
-//! share a [`tutti_ipc_shm::Region`] holding a ring of slots and two [`tutti_ipc_doorbell::Doorbell`]s
+//! share a [`tutti_ipc_shm::Region`] holding a ring of slots and two [`tutti_ipc_notify`] channels
 //! that wake whichever side is waiting. Payloads are bytes: the caller serialises.
 //!
 //! What the crate guarantees:

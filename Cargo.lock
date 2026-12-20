@@ -275,7 +275,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "tutti-ipc-doorbell"
+name = "tutti-ipc-exchange"
+version = "0.1.0"
+dependencies = [
+ "loom",
+ "thiserror",
+ "tutti-ipc-notify",
+ "tutti-ipc-shm",
+]
+
+[[package]]
+name = "tutti-ipc-notify"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -284,16 +294,6 @@ dependencies = [
  "thiserror",
  "tutti-ipc-shm",
  "windows-sys",
-]
-
-[[package]]
-name = "tutti-ipc-exchange"
-version = "0.1.0"
-dependencies = [
- "loom",
- "thiserror",
- "tutti-ipc-doorbell",
- "tutti-ipc-shm",
 ]
 
 [[package]]

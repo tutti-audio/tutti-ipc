@@ -12,7 +12,7 @@ use std::str::FromStr;
 pub struct Handle(Option<u64>);
 
 impl Handle {
-    /// No handle: what an object that needs none shares (a doorbell on Linux and macOS).
+    /// No handle: what an object that needs none shares (a notifier or listener on Linux and macOS).
     pub const EMPTY: Handle = Handle(None);
 
     /// Names the handle with the number `raw`.

@@ -42,7 +42,7 @@ jobs:
       - run: rustup toolchain install
       - run: cargo test --workspace --locked
 
-  # The loom models of the doorbell's word protocol and the exchange's slot protocol, run over the
+  # The loom models of the notification word protocol and the exchange's slot protocol, run over the
   # shipped code. `--cfg loom` changes what the code and the lints see, and no other job compiles it.
   loom:
     runs-on: ubuntu-latest
@@ -53,9 +53,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
-      - run: cargo clippy --locked -p tutti-ipc-doorbell -p tutti-ipc-exchange --lib --tests -- -D warnings
+      - run: cargo clippy --locked -p tutti-ipc-notify -p tutti-ipc-exchange --lib --tests -- -D warnings
       - run: |
-          LOOM_MAX_PREEMPTIONS=3 cargo test --locked -p tutti-ipc-doorbell --release --lib
+          LOOM_MAX_PREEMPTIONS=3 cargo test --locked -p tutti-ipc-notify --release --lib
           LOOM_MAX_PREEMPTIONS=3 cargo test --locked -p tutti-ipc-exchange --release --lib
 
   # Licences, advisories, bans and sources of the dependency tree, from deny.toml.

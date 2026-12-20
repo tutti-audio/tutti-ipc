@@ -1,21 +1,21 @@
-//! The request and reply protocol, over any [`Mem`] and [`Bell`]: the shipped code runs over a
-//! region and doorbells, the loom models over loom's atomics.
+//! The request and reply protocol, over any [`Mem`] and [`Notify`] and [`Listen`]: the shipped code runs over a
+//! region and notification channels, the loom models over loom's atomics.
 //!
 //! One requester and one responder share a ring of `depth` slots. A request with sequence number
 //! `seq` goes in slot `seq % depth` and its reply in the same slot's reply half; each half is a
 //! sequence lock (`seqlock`) whose word holds a stamp of the epoch and the number.
 //!
 //! - **Request:** the requester writes the slot, publishes its stamp, stores the stamp in
-//!   `RequestHead` (release) and rings the responder.
+//!   `RequestHead` (release) and notifies the responder.
 //! - **Take:** the responder reads `RequestHead`, copies that slot and checks its stamp after the
 //!   copy. It takes the newest request and passes over older ones (counted): a request nobody has
 //!   answered by the time a newer one arrives is not worth answering.
 //! - **Reply:** the responder writes the reply half of the same slot, publishes its stamp, moves
-//!   `ReplyHead` forward (release) and rings the requester.
+//!   `ReplyHead` forward (release) and notifies the requester.
 //! - **Collect:** the requester reads `ReplyHead` first, then the slot. A stamp equal to the one it
 //!   asked for, still equal after the copy, is the reply. Otherwise, if the head is at or past the
 //!   request, the responder moved on or the ring went round: the reply will not come
-//!   ([`Miss::Skipped`]), answered at once. Otherwise it waits on the doorbell for the deadline.
+//!   ([`Miss::Skipped`]), answered at once. Otherwise it waits on its listener for the deadline.
 //! - **Late:** a reply stamped with another number is never delivered. A request whose wait timed
 //!   out is remembered, and when the head later passes it the reply (or its absence) is counted.
 //! - **Epoch:** a restart bumps the epoch and resets the numbers. Stamps carry the epoch, so an old
@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use crate::error::{ReplyError, SendError};
 use crate::layout::Shape;
-use crate::mem::{Bell, Cell, Mem, Part, Wake};
+use crate::mem::{Cell, Listen, Mem, Notify, Part, Wake};
 use crate::seqlock::{self, Read};
 use crate::stamp::{gone, is_after, next_epoch, parts, same_epoch, seq_in, stamp};
 use crate::sync::Ordering;
@@ -58,12 +58,12 @@ fn slot_of(seq: u32, depth: usize) -> usize {
 }
 
 #[derive(Debug)]
-pub(crate) struct Requester<M: Mem, B: Bell> {
+pub(crate) struct Requester<M: Mem, N: Notify, L: Listen> {
     mem: M,
-    /// Rung after each request.
-    request_bell: B,
+    /// Notified after each request.
+    request_notify: N,
     /// Waited on for replies.
-    reply_bell: B,
+    reply_listen: L,
     shape: Shape,
     epoch: u32,
     next: u32,
@@ -74,13 +74,13 @@ pub(crate) struct Requester<M: Mem, B: Bell> {
     counters: RequesterCounters,
 }
 
-impl<M: Mem, B: Bell> Requester<M, B> {
-    pub(crate) fn new(mem: M, request_bell: B, reply_bell: B, shape: Shape) -> Self {
+impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
+    pub(crate) fn new(mem: M, request_notify: N, reply_listen: L, shape: Shape) -> Self {
         let epoch = mem.cell(Cell::Epoch).load(Ordering::Acquire) as u32;
         Requester {
             mem,
-            request_bell,
-            reply_bell,
+            request_notify,
+            reply_listen,
             shape,
             epoch,
             next: 1,
@@ -92,10 +92,6 @@ impl<M: Mem, B: Bell> Requester<M, B> {
 
     pub(crate) fn mem(&self) -> &M {
         &self.mem
-    }
-
-    pub(crate) fn bells(&self) -> (&B, &B) {
-        (&self.request_bell, &self.reply_bell)
     }
 
     pub(crate) fn counters(&self) -> RequesterCounters {
@@ -143,7 +139,7 @@ impl<M: Mem, B: Bell> Requester<M, B> {
         self.mem
             .cell(Cell::RequestHead)
             .store(stamp, Ordering::Release);
-        self.request_bell.ring();
+        self.request_notify.notify();
         Ok(Seq(seq))
     }
 
@@ -176,7 +172,7 @@ impl<M: Mem, B: Bell> Requester<M, B> {
                 Err(Miss::NotYet) => {}
                 done => return done,
             }
-            if self.reply_bell.wait(deadline) == Wake::TimedOut {
+            if self.reply_listen.wait(deadline) == Wake::TimedOut {
                 break;
             }
         }
@@ -265,23 +261,23 @@ impl<M: Mem, B: Bell> Requester<M, B> {
     }
 }
 
-impl<M: Mem, B: Bell> Drop for Requester<M, B> {
+impl<M: Mem, N: Notify, L: Listen> Drop for Requester<M, N, L> {
     fn drop(&mut self) {
         // Say so, and wake the responder so it finds out now.
         self.mem
             .cell(Cell::RequesterGone)
             .store(gone(self.epoch), Ordering::Release);
-        self.request_bell.ring();
+        self.request_notify.notify();
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct Responder<M: Mem, B: Bell> {
+pub(crate) struct Responder<M: Mem, N: Notify, L: Listen> {
     mem: M,
     /// Waited on for requests.
-    request_bell: B,
-    /// Rung after each reply.
-    reply_bell: B,
+    request_listen: L,
+    /// Notified after each reply.
+    reply_notify: N,
     shape: Shape,
     epoch: u32,
     /// The newest request taken in this epoch; 0 before the first, as numbers start at 1.
@@ -289,13 +285,13 @@ pub(crate) struct Responder<M: Mem, B: Bell> {
     counters: ResponderCounters,
 }
 
-impl<M: Mem, B: Bell> Responder<M, B> {
-    pub(crate) fn new(mem: M, request_bell: B, reply_bell: B, shape: Shape) -> Self {
+impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
+    pub(crate) fn new(mem: M, request_listen: L, reply_notify: N, shape: Shape) -> Self {
         let epoch = mem.cell(Cell::Epoch).load(Ordering::Acquire) as u32;
         Responder {
             mem,
-            request_bell,
-            reply_bell,
+            request_listen,
+            reply_notify,
             shape,
             epoch,
             last_taken: 0,
@@ -321,7 +317,7 @@ impl<M: Mem, B: Bell> Responder<M, B> {
                 Err(Idle::NotYet) => {}
                 done => return done,
             }
-            if self.request_bell.wait(deadline) == Wake::TimedOut {
+            if self.request_listen.wait(deadline) == Wake::TimedOut {
                 break;
             }
         }
@@ -410,21 +406,21 @@ impl<M: Mem, B: Bell> Responder<M, B> {
         {
             head.store(stamp, Ordering::Release);
         }
-        self.reply_bell.ring();
+        self.reply_notify.notify();
         Ok(())
     }
 }
 
-impl<M: Mem, B: Bell> Drop for Responder<M, B> {
+impl<M: Mem, N: Notify, L: Listen> Drop for Responder<M, N, L> {
     fn drop(&mut self) {
         self.mem
             .cell(Cell::ResponderGone)
             .store(gone(self.epoch), Ordering::Release);
-        self.reply_bell.ring();
+        self.reply_notify.notify();
     }
 }
 
-/// The protocol over plain atomics in a `Vec`, with a doorbell that is never rung: the logic of
+/// The protocol over plain atomics in a `Vec`, with a notifier nobody hears: the logic of
 /// numbers, epochs and counters, which no thread interleaving is needed to reach.
 #[cfg(all(test, not(loom)))]
 mod tests {
@@ -494,19 +490,24 @@ mod tests {
         }
     }
 
-    /// A doorbell that never rings and always times out: nothing waits here.
+    /// A channel that never notifies and whose wait always times out: nothing waits here.
     #[derive(Clone)]
     struct Silent;
 
-    impl Bell for Silent {
-        fn ring(&self) {}
+    impl Notify for Silent {
+        fn notify(&self) {}
+    }
 
+    impl Listen for Silent {
         fn wait(&self, _deadline: Instant) -> Wake {
             Wake::TimedOut
         }
     }
 
-    fn ends() -> (Requester<Words, Silent>, Responder<Words, Silent>) {
+    fn ends() -> (
+        Requester<Words, Silent, Silent>,
+        Responder<Words, Silent, Silent>,
+    ) {
         let mem = Words::new();
         (
             Requester::new(mem.clone(), Silent, Silent, SHAPE),
