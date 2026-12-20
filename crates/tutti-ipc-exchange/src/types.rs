@@ -1,0 +1,63 @@
+use std::fmt;
+
+/// The sequence number of a request, which names its reply.
+///
+/// Sequence numbers count up by one from 1 in each epoch and wrap at 2^32; they are compared in
+/// wrapping order, so a `Seq` is `Eq` and `Hash` but not `Ord`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Seq(pub(crate) u32);
+
+impl Seq {
+    /// Returns the number.
+    #[must_use]
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Display for Seq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A request a [`Responder`](crate::Responder) took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Request {
+    /// The request's sequence number: give it to [`Responder::reply`](crate::Responder::reply).
+    pub seq: Seq,
+    /// The bytes copied into the caller's buffer: the request's length, or the buffer's if shorter.
+    pub len: usize,
+    /// How many older requests the responder passed over to reach this one (the requester sent
+    /// them faster than they were taken).
+    pub skipped: u32,
+}
+
+/// What a [`Requester`](crate::Requester) has lost and discarded, since it was made or last
+/// restarted. All are counts, never reset on read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RequesterCounters {
+    /// Replies that arrived after the `recv` that waited for them had given up, and were not asked
+    /// for again; they went to no other request.
+    pub late: u64,
+    /// Replies that were never made or were overwritten before they were read: the responder moved
+    /// past the request, or the ring went round.
+    pub skipped: u64,
+    /// Copies of a reply thrown away because the slot was overwritten while it was read.
+    pub torn: u64,
+    /// Replies of an earlier epoch found in a slot and ignored: an old responder still running
+    /// after a restart.
+    pub stale: u64,
+}
+
+/// What a [`Responder`](crate::Responder) has lost and discarded. Counts, never reset on read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResponderCounters {
+    /// Requests passed over because a newer one was waiting.
+    pub skipped: u64,
+    /// Copies of a request thrown away because the slot was overwritten while it was read.
+    pub torn: u64,
+}

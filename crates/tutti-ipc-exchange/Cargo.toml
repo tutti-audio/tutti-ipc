@@ -1,0 +1,33 @@
+[package]
+name = "tutti-ipc-exchange"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Deadline request and reply between two processes over shared memory: a ring of slots, wrapping sequence numbers, late replies discarded and counted, a restart epoch"
+license.workspace = true
+repository.workspace = true
+exclude.workspace = true
+keywords = ["ipc", "shared-memory", "request-reply", "real-time", "seqlock"]
+readme = "README.md"
+categories = ["os", "concurrency"]
+
+[lints]
+workspace = true
+
+[dependencies]
+tutti-ipc-shm.workspace = true
+tutti-ipc-doorbell.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
+[[test]]
+name = "two_process"
+harness = false
+
+[[example]]
+name = "ping_pong"
+
+[dev-dependencies]
+tutti-ipc-shm.workspace = true

@@ -1,0 +1,238 @@
+use tutti_ipc_shm::Format;
+
+/// Bytes of header: seven cache lines (the epoch, the two heads, the two "gone" words and the two
+/// doorbell words), then one spare.
+pub(crate) const HEADER: usize = 512;
+pub(crate) const EPOCH: usize = 0;
+pub(crate) const REQUEST_HEAD: usize = 64;
+pub(crate) const REPLY_HEAD: usize = 128;
+pub(crate) const REQUESTER_GONE: usize = 192;
+pub(crate) const RESPONDER_GONE: usize = 256;
+pub(crate) const REQUEST_BELL: usize = 320;
+pub(crate) const REPLY_BELL: usize = 384;
+
+const MAGIC: [u8; 8] = *b"tuttixch";
+const VERSION: u32 = 1;
+
+/// Why a [`Layout`] is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum LayoutError {
+    /// The depth is not a power of two from [`Layout::MIN_DEPTH`] to [`Layout::MAX_DEPTH`].
+    #[error("depth {depth} is not a power of two from 8 to 64")]
+    Depth {
+        /// The refused depth.
+        depth: usize,
+    },
+    /// A payload length is above [`Layout::MAX_PAYLOAD`].
+    #[error("a payload of {len} bytes is above the {max} byte limit")]
+    TooLong {
+        /// The refused length.
+        len: usize,
+        /// The limit.
+        max: usize,
+    },
+}
+
+/// What an exchange holds: the longest request and reply it carries and how many slots its ring
+/// has. Both ends must be built from equal layouts; the header carries a fingerprint of it and
+/// [`Responder::open`](crate::Responder::open) refuses a mismatch.
+///
+/// The ring of `depth` slots lets `depth - 1` requests be outstanding before the oldest slot is
+/// reused; a reply whose slot was reused reads as [`Skipped`](crate::RecvTimeoutError::Skipped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Layout {
+    request_len: usize,
+    reply_len: usize,
+    depth: usize,
+}
+
+/// What the protocol needs of a layout, without its checks (the models build small ones).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shape {
+    pub(crate) request_len: usize,
+    pub(crate) reply_len: usize,
+    pub(crate) depth: usize,
+}
+
+const fn round_up(n: usize, to: usize) -> usize {
+    n.div_ceil(to) * to
+}
+
+impl Layout {
+    /// The fewest slots a ring has.
+    pub const MIN_DEPTH: usize = 8;
+    /// The most slots a ring has.
+    pub const MAX_DEPTH: usize = 64;
+    /// The longest request or reply, in bytes.
+    pub const MAX_PAYLOAD: usize = (1 << 24) - 1;
+
+    /// Checks and builds a layout: requests of up to `request_len` bytes, replies of up to
+    /// `reply_len` bytes, `depth` slots.
+    ///
+    /// # Errors
+    ///
+    /// [`LayoutError::Depth`] unless `depth` is a power of two from 8 to 64 (so a wrapping
+    /// sequence number maps to the same slot on both sides across the wrap);
+    /// [`LayoutError::TooLong`] for a payload above [`Layout::MAX_PAYLOAD`].
+    pub fn new(request_len: usize, reply_len: usize, depth: usize) -> Result<Layout, LayoutError> {
+        if !depth.is_power_of_two() || !(Self::MIN_DEPTH..=Self::MAX_DEPTH).contains(&depth) {
+            return Err(LayoutError::Depth { depth });
+        }
+        for len in [request_len, reply_len] {
+            if len > Self::MAX_PAYLOAD {
+                return Err(LayoutError::TooLong {
+                    len,
+                    max: Self::MAX_PAYLOAD,
+                });
+            }
+        }
+        Ok(Layout {
+            request_len,
+            reply_len,
+            depth,
+        })
+    }
+
+    /// Returns the longest request in bytes.
+    #[must_use]
+    pub fn request_len(&self) -> usize {
+        self.request_len
+    }
+
+    /// Returns the longest reply in bytes.
+    #[must_use]
+    pub fn reply_len(&self) -> usize {
+        self.reply_len
+    }
+
+    /// Returns the number of slots.
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    pub(crate) fn shape(&self) -> Shape {
+        Shape {
+            request_len: self.request_len,
+            reply_len: self.reply_len,
+            depth: self.depth,
+        }
+    }
+
+    /// The header both ends check: this crate's magic and version, and the layout's fingerprint.
+    pub(crate) fn format(&self) -> Format {
+        Format {
+            magic: MAGIC,
+            version: VERSION,
+            layout: ((self.request_len as u64) << 40)
+                | ((self.reply_len as u64) << 16)
+                | self.depth as u64,
+        }
+    }
+
+    /// Bytes of the request half of a slot: its stamp, its length, its payload, to a cache line.
+    fn request_part(&self) -> usize {
+        round_up(16 + round_up(self.request_len, 8), 64)
+    }
+
+    fn reply_part(&self) -> usize {
+        round_up(16 + round_up(self.reply_len, 8), 64)
+    }
+
+    /// The region's payload length.
+    pub(crate) fn region_len(&self) -> usize {
+        HEADER + self.depth * (self.request_part() + self.reply_part())
+    }
+
+    fn slot(&self, slot: usize) -> usize {
+        debug_assert!(slot < self.depth);
+        HEADER + slot * (self.request_part() + self.reply_part())
+    }
+
+    pub(crate) fn request_stamp(&self, slot: usize) -> usize {
+        self.slot(slot)
+    }
+
+    pub(crate) fn request_len_at(&self, slot: usize) -> usize {
+        self.slot(slot) + 8
+    }
+
+    pub(crate) fn request_payload(&self, slot: usize) -> usize {
+        self.slot(slot) + 16
+    }
+
+    pub(crate) fn reply_stamp(&self, slot: usize) -> usize {
+        self.slot(slot) + self.request_part()
+    }
+
+    pub(crate) fn reply_len_at(&self, slot: usize) -> usize {
+        self.slot(slot) + self.request_part() + 8
+    }
+
+    pub(crate) fn reply_payload(&self, slot: usize) -> usize {
+        self.slot(slot) + self.request_part() + 16
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_is_a_power_of_two_from_8_to_64() {
+        for depth in [8, 16, 32, 64] {
+            assert!(Layout::new(8, 8, depth).is_ok());
+        }
+        for depth in [0, 1, 4, 7, 9, 12, 100, 128] {
+            assert_eq!(Layout::new(8, 8, depth), Err(LayoutError::Depth { depth }));
+        }
+    }
+
+    #[test]
+    fn payloads_have_a_limit() {
+        assert!(Layout::new(Layout::MAX_PAYLOAD, 0, 8).is_ok());
+        assert!(matches!(
+            Layout::new(Layout::MAX_PAYLOAD + 1, 0, 8),
+            Err(LayoutError::TooLong { .. })
+        ));
+    }
+
+    #[test]
+    fn slots_do_not_overlap_and_fit_the_region() {
+        for (request, reply) in [(0, 0), (1, 1), (7, 9), (64, 64), (1000, 3)] {
+            let layout = Layout::new(request, reply, 8).unwrap();
+            let mut parts = Vec::new();
+            for slot in 0..8 {
+                parts.push((
+                    layout.request_stamp(slot),
+                    layout.request_payload(slot) + request,
+                ));
+                parts.push((layout.reply_stamp(slot), layout.reply_payload(slot) + reply));
+            }
+            parts.sort_unstable();
+            for pair in parts.windows(2) {
+                assert!(pair[0].1 <= pair[1].0, "{pair:?}");
+            }
+            assert!(parts[0].0 >= HEADER);
+            assert!(parts.last().unwrap().1 <= layout.region_len());
+            for slot in 0..8 {
+                assert_eq!(
+                    layout.request_stamp(slot) % 64,
+                    0,
+                    "a slot starts a cache line"
+                );
+                assert_eq!(layout.request_payload(slot) % 8, 0);
+                assert_eq!(layout.reply_payload(slot) % 8, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_fingerprint_tells_layouts_apart() {
+        let a = Layout::new(16, 32, 8).unwrap().format();
+        assert_ne!(a.layout, Layout::new(32, 16, 8).unwrap().format().layout);
+        assert_ne!(a.layout, Layout::new(16, 32, 16).unwrap().format().layout);
+        assert_ne!(a.layout, Layout::new(17, 32, 8).unwrap().format().layout);
+    }
+}

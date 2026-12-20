@@ -1,0 +1,80 @@
+//! A request and reply between two processes against a deadline.
+//!
+//! A [`Requester`] [`send`](Requester::send)s a request and a [`Responder`] answers it with
+//! [`reply`](Responder::reply); the requester asks for the reply by its [`Seq`] with
+//! [`try_recv`](Requester::try_recv), [`recv_timeout`](Requester::recv_timeout) or
+//! [`recv_deadline`](Requester::recv_deadline), as it would from an `mpsc` channel. The two ends
+//! share a [`tutti_ipc_shm::Region`] holding a ring of slots and two [`tutti_ipc_doorbell::Doorbell`]s
+//! that wake whichever side is waiting. Payloads are bytes: the caller serialises.
+//!
+//! What the crate guarantees:
+//!
+//! - **Deadlines.** Every wait ends at the deadline the caller gives, whatever the other process
+//!   does, including when it is killed. A deadline of "now" is the non-blocking form: there are no
+//!   modes.
+//! - **Whole replies to the asked request.** The reply copied out is checked after the copy: a
+//!   slot overwritten while it was read is thrown away and counted, and a reply to any other
+//!   request, or of an earlier epoch, is never returned.
+//! - **Late replies.** A reply that comes after its wait gave up is counted
+//!   ([`RequesterCounters::late`]) and goes to no other request: a reply is delivered only to the
+//!   `recv` that names its number.
+//! - **A responder that moved on is answered at once.** If the responder has replied to a later
+//!   request without replying to this one (it takes the newest request and passes over older ones),
+//!   the wait ends with [`Skipped`](RecvTimeoutError::Skipped) instead of running out the deadline.
+//! - **Restarts.** [`Requester::restart`] starts a new epoch, so a respawned responder is not
+//!   mistaken for the one it replaces, nor the old one's late replies for the new one's.
+//!
+//! One requester and one responder per exchange; make another exchange for another stream. No call
+//! allocates or takes a lock after the exchange is built. The crate has no `unsafe` code.
+//!
+//! In one process (as `mpsc::channel`):
+//!
+//! ```
+//! use std::time::Duration;
+//! use tutti_ipc_exchange::{Layout, channel};
+//!
+//! let (mut requester, mut responder) = channel(Layout::new(16, 16, 8)?)?;
+//! let responder = std::thread::spawn(move || {
+//!     let mut buf = [0; 16];
+//!     let request = responder.recv_timeout(Duration::from_secs(30), &mut buf).unwrap();
+//!     responder.reply(request.seq, &buf[..request.len].to_ascii_uppercase()).unwrap();
+//! });
+//!
+//! let seq = requester.send(b"hello")?;
+//! let mut reply = [0; 16];
+//! let n = requester.recv_timeout(seq, Duration::from_secs(30), &mut reply)?;
+//! assert_eq!(&reply[..n], b"HELLO");
+//! # responder.join().unwrap();
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+#![forbid(unsafe_code)]
+// Under `cfg(loom)` only the protocol and its models are built.
+#![cfg_attr(loom, allow(dead_code))]
+// The crate maps memory between operating system processes and never builds for the web, so
+// std's `Instant` is the right clock.
+#![allow(clippy::disallowed_types)]
+
+mod core;
+mod error;
+#[cfg(not(loom))]
+mod exchange;
+mod layout;
+#[cfg(all(test, loom))]
+mod loom_models;
+mod mem;
+#[cfg(not(loom))]
+mod region_mem;
+mod seqlock;
+mod stamp;
+mod sync;
+mod types;
+
+pub use error::{
+    CreateError, OpenError, ParseHandlesError, RecvTimeoutError, ReplyError, SendError, ShareError,
+    TryRecvError,
+};
+#[cfg(not(loom))]
+pub use exchange::{Handles, Requester, Responder, channel};
+pub use layout::{Layout, LayoutError};
+pub use types::{Request, RequesterCounters, ResponderCounters, Seq};

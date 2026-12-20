@@ -1,0 +1,137 @@
+use std::io;
+
+use tutti_ipc_shm::RangeError;
+
+/// Why [`Requester::send`](crate::Requester::send) refused a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SendError {
+    /// The request is longer than the layout's `request_len`.
+    #[error("a request of {len} bytes is longer than the layout's {max}")]
+    TooLong {
+        /// The request's length.
+        len: usize,
+        /// The layout's limit.
+        max: usize,
+    },
+    /// The responder was dropped.
+    #[error("the responder is gone")]
+    Disconnected,
+}
+
+/// Why [`Responder::reply`](crate::Responder::reply) refused a reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ReplyError {
+    /// The reply is longer than the layout's `reply_len`.
+    #[error("a reply of {len} bytes is longer than the layout's {max}")]
+    TooLong {
+        /// The reply's length.
+        len: usize,
+        /// The layout's limit.
+        max: usize,
+    },
+    /// The requester restarted the exchange: this responder is an old one and its replies are no
+    /// longer wanted.
+    #[error("the requester restarted the exchange: this responder was superseded")]
+    Superseded,
+    /// The requester was dropped.
+    #[error("the requester is gone")]
+    Disconnected,
+}
+
+/// Why [`Requester::try_recv`](crate::Requester::try_recv) returned no reply.
+///
+/// [`std::sync::mpsc::TryRecvError`] with one more case, [`Skipped`](TryRecvError::Skipped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum TryRecvError {
+    /// The reply is not there yet.
+    #[error("the reply is not there yet")]
+    Empty,
+    /// The responder moved past this request without replying to it, or the ring went round and
+    /// overwrote the reply: it will never come. Answered at once, never waited out.
+    #[error("the responder moved on: the reply will not come")]
+    Skipped,
+    /// The responder was dropped.
+    #[error("the responder is gone")]
+    Disconnected,
+}
+
+/// Why [`Requester::recv_timeout`](crate::Requester::recv_timeout) and
+/// [`recv_deadline`](crate::Requester::recv_deadline) returned no reply.
+///
+/// [`std::sync::mpsc::RecvTimeoutError`] with one more case,
+/// [`Skipped`](RecvTimeoutError::Skipped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RecvTimeoutError {
+    /// The deadline passed with no reply. A reply that comes later is counted in
+    /// [`RequesterCounters::late`](crate::RequesterCounters::late) and goes to no other request.
+    #[error("timed out waiting for the reply")]
+    Timeout,
+    /// The responder moved past this request without replying to it, or the ring went round and
+    /// overwrote the reply: it will never come. Answered at once, never waited out.
+    #[error("the responder moved on: the reply will not come")]
+    Skipped,
+    /// The responder was dropped.
+    #[error("the responder is gone")]
+    Disconnected,
+}
+
+/// Why an exchange could not be created.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CreateError {
+    /// The shared memory region could not be created.
+    #[error("creating the exchange's region failed")]
+    Region(#[from] tutti_ipc_shm::CreateError),
+    /// A doorbell could not be created.
+    #[error("creating the exchange's doorbell failed")]
+    Doorbell(#[from] tutti_ipc_doorbell::CreateError),
+    /// The operating system refused to duplicate a doorbell for the other end.
+    #[error("duplicating the exchange's doorbell failed")]
+    Io(#[from] io::Error),
+    /// The region is too small for the layout.
+    #[error("the region is too small for the layout")]
+    Range(#[from] RangeError),
+}
+
+/// Why an exchange could not be opened.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum OpenError {
+    /// The region was refused: not an exchange, another layout, or not what the handle names.
+    #[error("opening the exchange's region failed")]
+    Region(#[from] tutti_ipc_shm::OpenError),
+    /// A doorbell was refused.
+    #[error("opening the exchange's doorbell failed")]
+    Doorbell(#[from] tutti_ipc_doorbell::OpenError),
+    /// The region is too small for the layout.
+    #[error("the region is too small for the layout")]
+    Range(#[from] RangeError),
+}
+
+/// Why an exchange could not be shared with a child.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ShareError {
+    /// The region could not be shared.
+    #[error("sharing the exchange's region failed")]
+    Region(#[from] tutti_ipc_shm::ShareError),
+    /// A doorbell could not be shared.
+    #[error("sharing the exchange's doorbell failed")]
+    Doorbell(#[from] tutti_ipc_doorbell::ShareError),
+}
+
+/// Why text is not a [`Handles`](crate::Handles).
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ParseHandlesError {
+    /// There are not three parts separated by `:`.
+    #[error("expected three handles separated by ':'")]
+    Parts,
+    /// A part is not a handle.
+    #[error("a handle is not a number or '-'")]
+    Handle(#[from] std::num::ParseIntError),
+}
