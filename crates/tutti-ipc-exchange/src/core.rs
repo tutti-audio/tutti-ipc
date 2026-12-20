@@ -98,16 +98,12 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
         self.counts
     }
 
-    pub(crate) fn restart(&mut self) {
-        self.epoch = next_epoch(self.epoch);
-        // The old responder reads the epoch first, then finds nothing it may answer.
-        self.mem
-            .cell(Cell::Epoch)
-            .store(u64::from(self.epoch), Ordering::Release);
-        self.mem.cell(Cell::RequestHead).store(0, Ordering::Release);
-        self.mem.cell(Cell::ReplyHead).store(0, Ordering::Release);
-        // A responder stopped inside a reply leaves its slot claimed for ever: free those, so the
-        // new responder can answer there. (Only a claim: a published stamp is left as it is.)
+    /// As [`restart`](Requester::restart), and frees the reply slots an old responder left
+    /// claimed. Only for a caller that knows the old responder can write no more (its process was
+    /// waited on): a claim is what keeps two writers out of one slot, and freeing one whose owner
+    /// is only stopped would let the owner's late stores land under the new epoch's stamp.
+    pub(crate) fn restart_reclaiming(&mut self) {
+        self.restart();
         for slot in 0..self.shape.depth {
             let _ = self.mem.cell(Cell::ReplyStamp(slot)).compare_exchange(
                 seqlock::BUSY,
@@ -116,6 +112,18 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
                 Ordering::Relaxed,
             );
         }
+    }
+
+    pub(crate) fn restart(&mut self) {
+        self.epoch = next_epoch(self.epoch);
+        // The old responder reads the epoch first, then finds nothing it may answer. Reply slots
+        // are left exactly as they are: a slot an old responder has claimed stays claimed until
+        // that responder publishes, so no second writer ever reaches its words.
+        self.mem
+            .cell(Cell::Epoch)
+            .store(u64::from(self.epoch), Ordering::Release);
+        self.mem.cell(Cell::RequestHead).store(0, Ordering::Release);
+        self.mem.cell(Cell::ReplyHead).store(0, Ordering::Release);
         self.next = 1;
         for entry in &mut self.abandoned {
             if entry.take().is_some() {
@@ -839,22 +847,33 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_frees_a_slot_an_old_responder_left_claimed() {
-        let (mut requester, mut old) = ends();
-        let seq = requester.send(&[1]).unwrap();
-        let mut buf = [0; 16];
-        old.try_recv(&mut buf).unwrap();
-        let slot = slot_of(seq.get(), SHAPE.depth);
-        old.mem
-            .cell(Cell::ReplyStamp(slot))
-            .store(seqlock::BUSY, Ordering::Release);
-        requester.restart();
-        let mut new = Responder::new(requester.mem.clone(), Silent, Silent, SHAPE);
-        let seq = requester.send(&[2]).unwrap();
-        new.try_recv(&mut buf).unwrap();
-        new.reply(seq, &[5]).unwrap();
-        assert_eq!(requester.try_recv(seq, &mut buf), Ok(1));
-        assert_eq!(buf[0], 5);
+    fn a_restart_leaves_a_claimed_slot_to_its_owner_and_reclaiming_frees_it() {
+        for reclaim in [false, true] {
+            let (mut requester, mut old) = ends();
+            let seq = requester.send(&[1]).unwrap();
+            let mut buf = [0; 16];
+            old.try_recv(&mut buf).unwrap();
+            let slot = slot_of(seq.get(), SHAPE.depth);
+            // The old responder is inside a reply (or died inside one).
+            old.mem
+                .cell(Cell::ReplyStamp(slot))
+                .store(seqlock::BUSY, Ordering::Release);
+            if reclaim {
+                requester.restart_reclaiming();
+            } else {
+                requester.restart();
+            }
+            let mut new = Responder::new(requester.mem.clone(), Silent, Silent, SHAPE);
+            let seq = requester.send(&[2]).unwrap();
+            new.try_recv(&mut buf).unwrap();
+            if reclaim {
+                new.reply(seq, &[5]).unwrap();
+                assert_eq!(requester.try_recv(seq, &mut buf), Ok(1));
+                assert_eq!(buf[0], 5);
+            } else {
+                assert_eq!(new.reply(seq, &[5]), Err(ReplyError::Busy));
+            }
+        }
     }
 
     #[test]

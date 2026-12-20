@@ -31,15 +31,29 @@
 //!   so does a `restart` that leaves the heads alone while the head check ignores the epoch. With
 //!   the epoch kept, the head is read as no reply of this epoch and the answer is `NotYet`.
 //! - `a_restart_between_the_check_and_the_write_never_tears_a_reply`: two writers in one reply
-//!   slot. The old responder's `reply` and the new responder's run against each other with two
-//!   preemptions enough to interleave their stores: the old begins, the new begins and stores its
-//!   first word, the old stores its words and publishes, the new stores its second word and
-//!   publishes, which leaves `[99, 77]` under the new epoch's stamp, and `try_recv` (the same
-//!   stamp before and after the copy) delivers it; the model's `[77; 16]` check fails. The claim
-//!   (`seqlock::write_claim`, a compare-exchange from the stamp read before writing) lets only one
-//!   of the two write: the other gets `Busy` or `Superseded` and stores no word, so the reply is
-//!   whole or lost. Removing the claim (a plain `write_begin`) or making it unconditional is
-//!   caught; so is a `write_claim` that does not compare.
+//!   slot. Whether a slot has one writer is decided by one thing: the compare-exchange from the
+//!   stamp read before writing to the busy mark (`seqlock::write_claim`) succeeds for one of two
+//!   racing claimants, because both act on the same word, and nothing but its claimant ever takes
+//!   the mark off (`write_end`, or `write_release` before any data store). `restart` leaves every
+//!   claim alone.
+//!   Why the fixed protocol passes: take the interleaving where the old responder passed its
+//!   epoch check and claims, then the restart runs and the new responder replies. The new claim
+//!   reads the busy mark (or its compare-exchange fails on it) and returns `Busy` before storing
+//!   a word; the old responder's words and its `write_end` carry the old epoch's stamp, which the
+//!   requester does not accept for the new epoch's number, so the model sees `NotYet`. Take the
+//!   interleaving where the new reply publishes first: the old claim, which reads the new stamp as
+//!   the word it expects, succeeds, finds the epoch changed and gives the slot back unwritten
+//!   (`write_release`), and the model sees the new reply, `[77; 16]`, or `Skipped` while the mark
+//!   was up. In neither is a word of the slot stored by both.
+//!   Why dropping the claim, or letting `restart` clear a busy mark, fails: with no claim the old
+//!   and the new reply store their words in any order, and `[99, 77]` under the new stamp is
+//!   delivered; with the mark cleared by `restart` (the first version of this protocol, which CI's
+//!   run of this model rejected) the old responder claims, the restart clears its mark, the new
+//!   responder claims and stores `[77; 16]`, the old one stores `[99; 16]` over it and publishes
+//!   the old stamp, and the new responder publishes the new stamp over the old one's words:
+//!   `try_recv` delivers `[99; 16]` as the answer to the new request, which the model's
+//!   `[77; 16]` check rejects. Removing the epoch from the stamp compare instead is caught by the
+//!   model above.
 //!
 //! The models run with `LOOM_MAX_PREEMPTIONS=3` (CI sets it); the unbounded search is far longer.
 

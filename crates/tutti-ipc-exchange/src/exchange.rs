@@ -241,13 +241,25 @@ impl Requester {
     /// wrote before it noticed carries the old epoch and is ignored (and counted as
     /// [`stale`](RequesterCounts::stale)), even if its number is one the new epoch has reused.
     ///
-    /// A reply is written under a claim of its slot, so an old responder and a new one never write
-    /// the same slot at once: the second to claim is refused ([`ReplyError::Busy`]). A restart
-    /// frees a slot an old responder left claimed. Stop the old responder first (kill its process)
-    /// when you can: one that is stopped inside a reply write and resumed after the restart can
-    /// still write into a slot the restart freed.
+    /// A reply is written under a claim of its slot, which only the claimant ends by publishing,
+    /// so an old responder and a new one never write the same slot at once, however the old one
+    /// is scheduled (even stopped for a long time inside a reply and resumed after the restart):
+    /// the second to claim is refused ([`ReplyError::Busy`]). A restart leaves every claim alone.
+    /// The price is that a responder that dies inside a reply write leaves its slot claimed, and
+    /// replies to numbers that map to it are refused `Busy` until
+    /// [`restart_reclaiming`](Requester::restart_reclaiming).
     pub fn restart(&mut self) {
         self.core.restart();
+    }
+
+    /// As [`restart`](Requester::restart), and frees the reply slots the old responder left
+    /// claimed: for a responder that died inside a reply write.
+    ///
+    /// Call it only when the old responder can write no more, that is when its process has been
+    /// waited on. A claim is what keeps two writers out of one slot: freeing one whose owner is
+    /// only stopped lets the owner's late stores land under the new epoch's stamp.
+    pub fn restart_reclaiming(&mut self) {
+        self.core.restart_reclaiming();
     }
 
     /// Publishes `request` (at most [`Layout::request_len`] bytes) and notifies the responder. Never
