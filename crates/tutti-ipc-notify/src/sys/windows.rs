@@ -44,6 +44,16 @@ impl Os {
         duplicate(source).map(Os)
     }
 
+    pub(crate) fn open_owned(handle: Option<OwnedHandle>) -> io::Result<Os> {
+        handle
+            .map(Os)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))
+    }
+
+    pub(crate) fn try_clone_to_owned(&self) -> io::Result<Option<OwnedHandle>> {
+        self.0.try_clone().map(Some)
+    }
+
     /// A duplicate of the event for the child: [`Share::handle`] duplicates it again into the
     /// child's process, so nothing is inherited.
     pub(crate) fn share(&self) -> io::Result<Option<Share>> {

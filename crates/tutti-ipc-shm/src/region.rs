@@ -1,6 +1,7 @@
 #![allow(unsafe_code)]
 
 use std::fmt;
+use std::io;
 use std::ops::Deref;
 use std::process::Command;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::error::{CreateError, OpenError, RangeError, ShareError};
 use crate::handle::Handle;
 use crate::share::Share;
-use crate::sys;
+use crate::sys::{self, OwnedHandle};
 
 /// Bytes of header before the payload: magic, version, layout, payload length.
 const HEADER: usize = 64;
@@ -130,7 +131,8 @@ impl Region {
     /// Checks the header against `format` and the object's size against the header before any
     /// payload byte is used. The inherited descriptor or handle is duplicated; the original stays
     /// open in this process until it exits (on Unix it is marked close-on-exec, so this process's
-    /// own children do not inherit it).
+    /// own children do not inherit it): a process that opens many regions in its life receives
+    /// them as owned handles instead ([`open_owned`](Region::open_owned)).
     ///
     /// # Errors
     ///
@@ -139,8 +141,43 @@ impl Region {
     /// [`OpenError::NotSealed`] on Linux for an object that can still shrink;
     /// [`OpenError::BadHandle`] and [`OpenError::Io`] when `handle` is not a mappable object.
     pub fn open(handle: Handle, format: &Format) -> Result<Region, OpenError> {
-        let raw = handle.get();
-        let (object, mapping) = sys::open_object(raw).map_err(|error| match error {
+        Region::checked(sys::open_object(handle.get()), format)
+    }
+
+    /// Opens a region from a handle this process owns, received in a message from the process that
+    /// made it ([`try_clone_to_owned`](Region::try_clone_to_owned) there). The checks are those of
+    /// [`open`](Region::open).
+    ///
+    /// The handle is the region's from here on: it is closed when the last clone and cell are
+    /// dropped, or at once if the region is refused. On Unix the descriptor is marked
+    /// close-on-exec, whatever it arrived as. On Windows the handle keeps the inheritance it was
+    /// made with (`DuplicateHandle` with inheritance off gives one that is not inherited).
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Region::open).
+    pub fn open_owned(handle: OwnedHandle, format: &Format) -> Result<Region, OpenError> {
+        Region::checked(sys::map_object(handle), format)
+    }
+
+    /// An owned duplicate of the region's handle, to send to another process, which opens it with
+    /// [`open_owned`](Region::open_owned); as
+    /// [`BorrowedFd::try_clone_to_owned`](https://doc.rust-lang.org/std/os/fd/struct.BorrowedFd.html#method.try_clone_to_owned).
+    /// The duplicate is not inherited by children, and the sender may drop it once it is sent.
+    ///
+    /// # Errors
+    ///
+    /// The system's error when it cannot duplicate the handle.
+    pub fn try_clone_to_owned(&self) -> io::Result<OwnedHandle> {
+        self.inner.object.0.try_clone()
+    }
+
+    /// Checks the header of a mapped object against `format`.
+    fn checked(
+        mapped: Result<(sys::Object, sys::Mapping), sys::ObjectError>,
+        format: &Format,
+    ) -> Result<Region, OpenError> {
+        let (object, mapping) = mapped.map_err(|error| match error {
             sys::ObjectError::Io(error) => OpenError::Io(error),
             sys::ObjectError::BadHandle(raw) => OpenError::BadHandle(raw),
             sys::ObjectError::NotSealed => OpenError::NotSealed,
@@ -431,6 +468,43 @@ mod tests {
             self.0 ^= self.0 << 17;
             self.0
         }
+    }
+
+    /// The owned form makes the checks `open` makes, and leaves the descriptor close-on-exec.
+    #[test]
+    fn an_owned_handle_is_checked_and_becomes_close_on_exec() {
+        use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
+
+        let region = Region::create(100, &FORMAT).unwrap();
+        let owned = region.try_clone_to_owned().unwrap();
+        assert!(fcntl_getfd(&owned).unwrap().contains(FdFlags::CLOEXEC));
+        // As a descriptor received without `MSG_CMSG_CLOEXEC` is.
+        fcntl_setfd(&owned, FdFlags::empty()).unwrap();
+        let opened = Region::open_owned(owned, &FORMAT).unwrap();
+        assert!(fcntl_getfd(&opened).unwrap().contains(FdFlags::CLOEXEC));
+        opened.atomic_u64(0).unwrap().store(7, Ordering::Relaxed);
+        assert_eq!(region.atomic_u64(0).unwrap().load(Ordering::Relaxed), 7);
+
+        let other = Format {
+            version: 4,
+            ..FORMAT
+        };
+        assert!(matches!(
+            Region::open_owned(region.try_clone_to_owned().unwrap(), &other),
+            Err(OpenError::Version { ours: 4, theirs: 3 })
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_owned_object_that_is_not_sealed_is_refused() {
+        use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
+        let fd = memfd_create("tutti-ipc-test", MemfdFlags::CLOEXEC).unwrap();
+        ftruncate(&fd, 4096).unwrap();
+        assert!(matches!(
+            Region::open_owned(fd, &FORMAT),
+            Err(OpenError::NotSealed)
+        ));
     }
 
     fn open_again(region: &Region) -> Result<Region, OpenError> {

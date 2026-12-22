@@ -1,7 +1,7 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::process::{Child, Command};
 use std::ptr;
 use std::sync::Arc;
@@ -14,6 +14,11 @@ use windows_sys::Win32::System::Memory::{
     PAGE_READWRITE, UnmapViewOfFile, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+/// An owned OS handle: a `HANDLE` here, a file descriptor on Unix. It is what travels to
+/// another process by `DuplicateHandle` or `SCM_RIGHTS`, and what
+/// [`Region::open_owned`](crate::Region::open_owned) takes.
+pub type OwnedHandle = std::os::windows::io::OwnedHandle;
 
 /// The owned handle of the pagefile-backed section; a clone keeps it open.
 #[derive(Clone, Debug)]
@@ -151,6 +156,11 @@ pub(crate) fn open_object(raw: u64) -> Result<(Object, Mapping), ObjectError> {
     }
     // SAFETY: `copy` is a handle `DuplicateHandle` just made, owned by nobody else.
     let handle = unsafe { OwnedHandle::from_raw_handle(copy.cast()) };
+    map_object(handle)
+}
+
+/// Maps the whole section `handle`, which is closed when the object is dropped.
+pub(crate) fn map_object(handle: OwnedHandle) -> Result<(Object, Mapping), ObjectError> {
     let mapping = Mapping::new(&handle)?;
     Ok((Object(Arc::new(handle)), mapping))
 }

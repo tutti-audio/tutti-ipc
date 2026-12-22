@@ -4,7 +4,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use tutti_ipc_notify::{self as notify, Listener, Notifier};
-use tutti_ipc_shm::{Handle, Region, Share as RegionShare};
+use tutti_ipc_shm::{Handle, OwnedHandle, Region, Share as RegionShare};
 
 use crate::core::{self, Idle, Miss};
 use crate::error::{
@@ -13,6 +13,7 @@ use crate::error::{
 };
 use crate::layout::{Layout, REPLY_NOTIFY, REQUEST_NOTIFY};
 use crate::region_mem::RegionMem;
+use crate::sync::Arc;
 use crate::types::{Received, RequesterCounts, ResponderCounts, Seq};
 
 /// What a child needs to open the exchange its parent made: the numbers of the region, of the
@@ -109,6 +110,42 @@ fn deadline_in(timeout: Duration) -> Instant {
         .unwrap_or(now)
 }
 
+/// A second notifier of the reply channel, for the requester's [`DisconnectHandle`]s.
+fn waker(reply_notifier: &Notifier) -> Result<Arc<Notifier>, CreateError> {
+    Ok(Arc::new(
+        reply_notifier
+            .try_clone()
+            .map_err(tutti_ipc_notify::CreateError::from)?,
+    ))
+}
+
+/// Ends the waits of the [`Requester`] it was taken from: for the thread that sees the responder's
+/// process exit, which the requester itself cannot.
+///
+/// [`disconnect`](DisconnectHandle::disconnect) makes the requester's present wait, and every later
+/// one, end at once with `Disconnected`, and [`send`](Requester::send) refuse with
+/// [`SendError::Disconnected`], as if the responder had been dropped. A reply already made is still
+/// delivered.
+///
+/// A handle speaks of the responder the requester had when the handle was taken.
+/// [`restart`](Requester::restart) (and [`restart_reclaiming`](Requester::restart_reclaiming)) is
+/// for its replacement: the requester waits again, and an old handle, however late it is used, does
+/// nothing to the new epoch. Take a new one for the replacement.
+///
+/// A handle can be cloned and sent to other threads, and may outlive the requester.
+/// [`disconnect`](DisconnectHandle::disconnect) never allocates, waits or takes a lock.
+#[derive(Clone, Debug)]
+pub struct DisconnectHandle {
+    core: core::Disconnect<Arc<Notifier>>,
+}
+
+impl DisconnectHandle {
+    /// Declares the responder gone and wakes the requester.
+    pub fn disconnect(&self) {
+        self.core.disconnect();
+    }
+}
+
 /// Makes an exchange whose two ends are in this process, as [`std::sync::mpsc::channel`] makes a
 /// channel. The ends may be moved to different threads. (For two processes, make a [`Requester`]
 /// with [`Requester::create`] and open the other end in the child with [`Responder::open`].)
@@ -120,6 +157,7 @@ pub fn channel(layout: Layout) -> Result<(Requester, Responder), CreateError> {
     let region = Region::create(layout.region_len(), &layout.format())?;
     let (request_notifier, request_listener) = notify::channel(region.atomic_u32(REQUEST_NOTIFY)?)?;
     let (reply_notifier, reply_listener) = notify::channel(region.atomic_u32(REPLY_NOTIFY)?)?;
+    let wake = waker(&reply_notifier)?;
     let responder = core::Responder::new(
         RegionMem::new(region.clone(), layout)?,
         request_listener,
@@ -135,6 +173,7 @@ pub fn channel(layout: Layout) -> Result<(Requester, Responder), CreateError> {
     Ok((
         Requester {
             core: requester,
+            wake,
             child: None,
         },
         Responder { core: responder },
@@ -165,14 +204,17 @@ pub fn channel(layout: Layout) -> Result<(Requester, Responder), CreateError> {
 /// a lockstep caller asks for the reply it just sent with a deadline a little before the next block;
 /// a pipelined one sends block `n` and collects block `n - k` with "now".
 ///
-/// A killed responder sets no flag: its requester sees [`Timeout`](RecvReplyTimeoutError::Timeout)
-/// until the deadline of every wait. Whether it is alive is for the caller to find out (the child
-/// handle that spawned it).
+/// A killed responder sets no flag: by itself its requester sees
+/// [`Timeout`](RecvReplyTimeoutError::Timeout) until the deadline of every wait. Whether it is alive
+/// is for the caller to find out (the child handle that spawned it); the thread that does ends the
+/// waits with a [`DisconnectHandle`].
 ///
-/// None of these methods allocates or takes a lock.
+/// None of the methods that send or receive allocates or takes a lock.
 #[derive(Debug)]
 pub struct Requester {
     core: core::Requester<RegionMem, Notifier, Listener>,
+    /// Notifies `core`'s own reply listener.
+    wake: Arc<Notifier>,
     /// The ends the child opens, held until the requester is dropped so their handles stay valid
     /// for the child to inherit; `None` for an exchange made by [`channel`].
     child: Option<ChildEnds>,
@@ -198,6 +240,7 @@ impl Requester {
             notify::channel(region.atomic_u32(REQUEST_NOTIFY)?)?;
         let (reply_notifier, reply_listener) = notify::channel(region.atomic_u32(REPLY_NOTIFY)?)?;
         Ok(Requester {
+            wake: waker(&reply_notifier)?,
             core: core::Requester::new(
                 RegionMem::new(region, layout)?,
                 request_notifier,
@@ -230,11 +273,48 @@ impl Requester {
         })
     }
 
+    /// Returns the handles of the exchange, owned, for a child that is already running: send them
+    /// to it, in this order, and it builds its end with [`Responder::open_owned`] and a
+    /// [`Layout`] of the same three numbers as this one's.
+    ///
+    /// The first is the region. Windows has two more, the events of the two notification channels;
+    /// Linux and macOS have none. They go by `SCM_RIGHTS` on Unix, and on Windows by
+    /// `DuplicateHandle` into the child's process. They are duplicates: drop them once sent.
+    ///
+    /// # Errors
+    ///
+    /// [`ShareError`] when the system cannot duplicate a handle, or [`ShareError::NotShareable`]
+    /// for a requester made by [`channel`].
+    pub fn try_clone_to_owned(&self) -> Result<Vec<OwnedHandle>, ShareError> {
+        let Some(child) = &self.child else {
+            return Err(ShareError::NotShareable);
+        };
+        let region = self.core.mem().region().try_clone_to_owned();
+        let mut handles = vec![region.map_err(tutti_ipc_shm::ShareError::from)?];
+        for event in [
+            child.request_listener.try_clone_to_owned(),
+            child.reply_notifier.try_clone_to_owned(),
+        ] {
+            handles.extend(event.map_err(tutti_ipc_notify::ShareError::from)?);
+        }
+        Ok(handles)
+    }
+
+    /// Returns a handle with which another thread ends this requester's waits: see
+    /// [`DisconnectHandle`].
+    #[must_use]
+    pub fn disconnect_handle(&self) -> DisconnectHandle {
+        DisconnectHandle {
+            core: self.core.disconnect_handle(self.wake.clone()),
+        }
+    }
+
     /// Starts a new epoch, for a replacement of the responder: call it before the replacement
     /// opens the exchange.
     ///
     /// Requests in flight are forgotten and sequence numbers start again from 1; the
-    /// [counts](Requester::counts) are kept. The old responder, if it is still running, finds its
+    /// [counts](Requester::counts) are kept. A [disconnect](DisconnectHandle) of the old responder
+    /// no longer applies, and its handles do nothing from here on. The old responder, if it is still running, finds its
     /// [`recv`](Responder::recv_deadline) end with
     /// [`Disconnected`](std::sync::mpsc::RecvTimeoutError::Disconnected) and its
     /// [`reply`](Responder::reply) refused as [`Superseded`](ReplyError::Superseded); a reply it
@@ -269,7 +349,7 @@ impl Requester {
     /// # Errors
     ///
     /// [`SendError::TooLong`] for a longer request; [`SendError::Disconnected`] once the responder
-    /// was dropped.
+    /// was dropped or [disconnected](DisconnectHandle).
     pub fn send(&mut self, request: &[u8]) -> Result<Seq, SendError> {
         self.core.send(request)
     }
@@ -280,7 +360,8 @@ impl Requester {
     /// # Errors
     ///
     /// [`TryRecvReplyError::Empty`] if it is not there yet, [`TryRecvReplyError::Skipped`] if it will not
-    /// come, [`TryRecvReplyError::Disconnected`] if the responder was dropped.
+    /// come, [`TryRecvReplyError::Disconnected`] if the responder was dropped or
+    /// [disconnected](DisconnectHandle).
     pub fn try_recv(&mut self, seq: Seq, buf: &mut [u8]) -> Result<usize, TryRecvReplyError> {
         self.core.try_recv(seq, buf).map_err(|miss| match miss {
             Miss::NotYet => TryRecvReplyError::Empty,
@@ -360,14 +441,7 @@ impl Responder {
             Listener::open(region.atomic_u32(REQUEST_NOTIFY)?, handles.request_listener)?;
         let reply_notifier =
             Notifier::open(region.atomic_u32(REPLY_NOTIFY)?, handles.reply_notifier)?;
-        Ok(Responder {
-            core: core::Responder::new(
-                RegionMem::new(region, layout)?,
-                request_listener,
-                reply_notifier,
-                layout.shape(),
-            ),
-        })
+        Responder::over(region, request_listener, reply_notifier, layout)
     }
 
     /// Takes the newest request if one has arrived, copying it into `buf` (the first bytes, if
@@ -415,8 +489,55 @@ impl Responder {
             })
     }
 
+    /// Opens the exchange a parent made, from the owned handles its
+    /// [`Requester::try_clone_to_owned`] returned, received in a message, and a `layout` equal to
+    /// the parent's. The checks are those of [`open`](Responder::open).
+    ///
+    /// The handles are the responder's from here on: they are closed when it is dropped, or at once
+    /// if the exchange is refused, so a long-lived process that opens one exchange after another
+    /// keeps nothing of the old ones. On Unix the descriptor is close-on-exec afterwards.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenError::Handles`] for a list of another length than an exchange's, otherwise as
+    /// [`open`](Responder::open).
+    pub fn open_owned(handles: Vec<OwnedHandle>, layout: Layout) -> Result<Responder, OpenError> {
+        let found = handles.len();
+        if found != 1 && found != 3 {
+            return Err(OpenError::Handles { found });
+        }
+        let mut handles = handles.into_iter();
+        let region = handles.next().ok_or(OpenError::Handles { found })?;
+        let region = Region::open_owned(region, &layout.format())?;
+        let request_listener =
+            Listener::open_owned(region.atomic_u32(REQUEST_NOTIFY)?, handles.next())?;
+        let reply_notifier =
+            Notifier::open_owned(region.atomic_u32(REPLY_NOTIFY)?, handles.next())?;
+        Responder::over(region, request_listener, reply_notifier, layout)
+    }
+
+    fn over(
+        region: Region,
+        request_listener: Listener,
+        reply_notifier: Notifier,
+        layout: Layout,
+    ) -> Result<Responder, OpenError> {
+        Ok(Responder {
+            core: core::Responder::new(
+                RegionMem::new(region, layout)?,
+                request_listener,
+                reply_notifier,
+                layout.shape(),
+            ),
+        })
+    }
+
     /// Answers request `seq` with `reply` (at most [`Layout::reply_len`] bytes) and notifies the
     /// requester. Never waits.
+    ///
+    /// Answer in the order taken. A reply to a request older than one already answered takes that
+    /// one's slot when their numbers differ by a multiple of `depth`, and the newer reply, if not
+    /// yet read, is then [`Skipped`](RecvReplyTimeoutError::Skipped).
     ///
     /// # Errors
     ///

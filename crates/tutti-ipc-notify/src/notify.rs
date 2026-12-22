@@ -1,6 +1,7 @@
+use std::io;
 use std::time::{Duration, Instant};
 
-use tutti_ipc_shm::{Handle, Share, SharedU32};
+use tutti_ipc_shm::{Handle, OwnedHandle, Share, SharedU32};
 
 use crate::error::{CreateError, OpenError, ShareError};
 use crate::protocol::{self, IDLE, Waited};
@@ -60,8 +61,8 @@ pub fn channel(word: SharedU32) -> Result<(Notifier, Listener), CreateError> {
 /// `Thread::unpark` before a `park` is. One is never lost to the order the two sides run in.
 ///
 /// `notify` is one atomic swap, plus a system call only when the listener is asleep; it never
-/// allocates and never takes a lock, so it is safe to call from an audio thread. Use one notifier
-/// per word.
+/// allocates and never takes a lock, so it is safe to call from an audio thread. A word has one
+/// [`Listener`]; another thread that must wake it takes a [`try_clone`](Notifier::try_clone).
 ///
 /// This is `tutti-rt-notify`'s [`Notifier`](https://docs.rs/tutti-rt-notify) for another process:
 /// there the other side is an `async` future completed from a tick thread in the same process; here
@@ -84,6 +85,42 @@ impl Notifier {
         Ok(Notifier {
             word,
             os: Os::open(handle)?,
+        })
+    }
+
+    /// As [`open`](Notifier::open), with a handle this process owns, received in a message: what
+    /// [`try_clone_to_owned`](Notifier::try_clone_to_owned) gave the sender, `None` where it gave
+    /// none. The handle is the notifier's from here on and is closed with it.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenError::Io`] on Windows when `handle` is `None`.
+    pub fn open_owned(word: SharedU32, handle: Option<OwnedHandle>) -> Result<Notifier, OpenError> {
+        Ok(Notifier {
+            word,
+            os: Os::open_owned(handle)?,
+        })
+    }
+
+    /// Returns an owned duplicate of what another process needs besides the word, to send it for
+    /// [`Notifier::open_owned`]: `None` on Linux and macOS, on Windows the event.
+    ///
+    /// # Errors
+    ///
+    /// The system's error on Windows when it cannot duplicate the event.
+    pub fn try_clone_to_owned(&self) -> io::Result<Option<OwnedHandle>> {
+        self.os.try_clone_to_owned()
+    }
+
+    /// Returns another notifier for the same word and [`Listener`], for another thread.
+    ///
+    /// # Errors
+    ///
+    /// The system's error on Windows when it cannot duplicate the event.
+    pub fn try_clone(&self) -> io::Result<Notifier> {
+        Ok(Notifier {
+            word: self.word.clone(),
+            os: self.os.try_clone()?,
         })
     }
 
@@ -163,6 +200,30 @@ impl Listener {
         })
     }
 
+    /// As [`open`](Listener::open), with a handle this process owns, received in a message: what
+    /// [`try_clone_to_owned`](Listener::try_clone_to_owned) gave the sender, `None` where it gave
+    /// none. The handle is the listener's from here on and is closed with it.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenError::Io`] on Windows when `handle` is `None`.
+    pub fn open_owned(word: SharedU32, handle: Option<OwnedHandle>) -> Result<Listener, OpenError> {
+        Ok(Listener {
+            word,
+            os: Os::open_owned(handle)?,
+        })
+    }
+
+    /// Returns an owned duplicate of what another process needs besides the word, to send it for
+    /// [`Listener::open_owned`]: `None` on Linux and macOS, on Windows the event.
+    ///
+    /// # Errors
+    ///
+    /// The system's error on Windows when it cannot duplicate the event.
+    pub fn try_clone_to_owned(&self) -> io::Result<Option<OwnedHandle>> {
+        self.os.try_clone_to_owned()
+    }
+
     /// As [`Notifier::share`], for the listener's end.
     ///
     /// # Errors
@@ -197,5 +258,34 @@ impl Listener {
                 .filter(|left| !left.is_zero())
         })
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tutti_ipc_shm::{Format, Region};
+
+    use super::*;
+
+    /// A second notifier, and ends rebuilt from owned handles, all reach the one listener.
+    #[test]
+    fn clones_and_owned_ends_notify_the_same_listener() {
+        let format = Format {
+            magic: *b"notifier",
+            version: 1,
+            layout: 0,
+        };
+        let region = Region::create(64, &format).unwrap();
+        let word = || region.atomic_u32(0).unwrap();
+        let (notifier, listener) = channel(word()).unwrap();
+        let clone = notifier.try_clone().unwrap();
+        let owned = Notifier::open_owned(word(), notifier.try_clone_to_owned().unwrap()).unwrap();
+        let waiter = Listener::open_owned(word(), listener.try_clone_to_owned().unwrap()).unwrap();
+        for notifier in [clone, owned] {
+            // On another thread and against a wait that may have begun: a real wake.
+            let thread = std::thread::spawn(move || notifier.notify());
+            assert!(!waiter.wait_timeout(Duration::from_secs(60)).timed_out());
+            thread.join().unwrap();
+        }
     }
 }

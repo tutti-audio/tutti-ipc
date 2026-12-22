@@ -24,6 +24,10 @@
 //! - `notifications_are_never_lost_and_never_invented`: a `notify` that counts instead of setting a level
 //!   (more wakes than notifications); a wait that leaves `NOTIFIED` set after `Woken` (a later wait wakes for
 //!   a notification that was already consumed).
+//! - `two_notifiers_reach_the_one_waiter`: two threads with a notifier each, as
+//!   `Notifier::try_clone` gives. A wait that consumes the later notification but misses what the
+//!   earlier notifier wrote (a `swap` in `notify` that is not a read-modify-write, or is weakened
+//!   from `Release`) ends with the waiter asleep for good: deadlock, or a stale read.
 
 use std::time::Duration;
 
@@ -167,5 +171,35 @@ fn notifications_are_never_lost_and_never_invented() {
             "{wakes} wakes for two notifications"
         );
         assert_eq!(word.load(Ordering::Relaxed), IDLE);
+    });
+}
+
+#[test]
+fn two_notifiers_reach_the_one_waiter() {
+    loom::model(|| {
+        let shared = Arc::new((
+            Blocking::new(),
+            AtomicU32::new(IDLE),
+            [AtomicU32::new(0), AtomicU32::new(0)],
+        ));
+        let notifiers = [0, 1].map(|i| {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                shared.2[i].store(1, Ordering::Relaxed);
+                notify(&shared.0, &shared.1);
+            })
+        });
+        // Never out of time: each notification must be seen with what came before it.
+        while shared
+            .2
+            .iter()
+            .any(|flag| flag.load(Ordering::Relaxed) == 0)
+        {
+            let waited = wait(&shared.0, &shared.1, || Some(Duration::from_secs(1)));
+            assert_eq!(waited, Waited::Woken);
+        }
+        for notifier in notifiers {
+            notifier.join().unwrap();
+        }
     });
 }

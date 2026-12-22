@@ -11,6 +11,11 @@ use rustix::fs::{fstat, ftruncate};
 use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_getfd, fcntl_setfd};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
+/// An owned OS handle: a file descriptor here, a `HANDLE` on Windows. It is what travels to
+/// another process by `SCM_RIGHTS` or `DuplicateHandle`, and what
+/// [`Region::open_owned`](crate::Region::open_owned) takes.
+pub type OwnedHandle = OwnedFd;
+
 /// The owned descriptor of the memory object; a clone keeps it open.
 #[derive(Clone, Debug)]
 pub(crate) struct Object(pub(crate) Arc<OwnedFd>);
@@ -173,12 +178,19 @@ pub(crate) fn open_object(raw: u64) -> Result<(Object, Mapping), ObjectError> {
     let fd = fcntl_dupfd_cloexec(borrowed, 3)?;
     // The inherited number is not needed again: keep it from leaking into this process's own children.
     fcntl_setfd(borrowed, FdFlags::CLOEXEC)?;
+    map_object(fd)
+}
+
+/// Maps the whole object `fd`, which is closed when the object is dropped, and marks it
+/// close-on-exec: a descriptor received in a message need not be.
+pub(crate) fn map_object(fd: OwnedFd) -> Result<(Object, Mapping), ObjectError> {
+    fcntl_setfd(&fd, FdFlags::CLOEXEC)?;
     // Seals first: a holder of an unsealed object could shrink it between the size and the seal
     // check, and the mapping would then be longer than the object. Once the seals are there the
     // size cannot change, so the size read after them is the size for good.
     check_sealed(&fd)?;
     let size = fstat(&fd)?.st_size;
-    let size = usize::try_from(size).map_err(|_| ObjectError::BadHandle(raw))?;
+    let size = usize::try_from(size).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
     let mapping = Mapping::new(fd.as_fd(), size)?;
     Ok((Object(Arc::new(fd)), mapping))
 }

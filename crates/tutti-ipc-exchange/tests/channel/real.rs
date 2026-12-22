@@ -5,8 +5,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use tutti_ipc_exchange::{Handles, OpenError, Requester, Responder};
-use tutti_ipc_exchange::{Layout, RecvReplyTimeoutError, ReplyError, TryRecvReplyError, channel};
+use tutti_ipc_exchange::Handles;
+use tutti_ipc_exchange::{
+    Layout, OpenError, RecvReplyTimeoutError, ReplyError, Requester, Responder, ShareError,
+    TryRecvReplyError, channel,
+};
 
 /// A wait that must end because of an event gets this long: a hang guard, never a measure.
 const GUARD: Duration = Duration::from_secs(60);
@@ -271,4 +274,39 @@ fn handles_read_back_from_their_text() {
     assert!("1:2".parse::<Handles>().is_err());
     assert!("1:2:3:4".parse::<Handles>().is_err());
     assert!("1:x:3".parse::<Handles>().is_err());
+}
+
+#[test]
+fn an_exchange_opens_from_owned_handles_only_whole_and_of_its_layout() {
+    let layout = Layout::new(8, 8, 2).unwrap();
+    let mut requester = Requester::create(layout).unwrap();
+    let owned = || requester.try_clone_to_owned().unwrap();
+    assert!(matches!(
+        Responder::open_owned(Vec::new(), layout),
+        Err(OpenError::Handles { found: 0 })
+    ));
+    let mut two = owned();
+    two.extend(owned());
+    two.truncate(2);
+    assert!(matches!(
+        Responder::open_owned(two, layout),
+        Err(OpenError::Handles { found: 2 })
+    ));
+    assert!(matches!(
+        Responder::open_owned(owned(), Layout::new(8, 8, 4).unwrap()),
+        Err(OpenError::Region(tutti_ipc_shm::OpenError::Layout { .. }))
+    ));
+    let mut responder = Responder::open_owned(owned(), layout).unwrap();
+    let seq = requester.send(&[5]).unwrap();
+    let mut buf = [0; 8];
+    let request = responder.recv_timeout(GUARD, &mut buf).unwrap();
+    responder.reply(request.seq, &[6]).unwrap();
+    assert_eq!(requester.recv_timeout(seq, GUARD, &mut buf), Ok(1));
+    assert_eq!(buf[0], 6);
+
+    let (in_process, _responder) = channel(layout).unwrap();
+    assert!(matches!(
+        in_process.try_clone_to_owned(),
+        Err(ShareError::NotShareable)
+    ));
 }

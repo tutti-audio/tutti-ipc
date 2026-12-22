@@ -7,7 +7,7 @@ use std::io;
 use std::sync::atomic::AtomicU32;
 use std::time::Duration;
 
-use tutti_ipc_shm::{Handle, Share};
+use tutti_ipc_shm::{Handle, OwnedHandle, Share};
 
 use crate::protocol::Park;
 
@@ -24,7 +24,15 @@ impl Os {
         Ok(Os)
     }
 
+    pub(crate) fn open_owned(_handle: Option<OwnedHandle>) -> io::Result<Os> {
+        Ok(Os)
+    }
+
     pub(crate) fn share(&self) -> io::Result<Option<Share>> {
+        Ok(None)
+    }
+
+    pub(crate) fn try_clone_to_owned(&self) -> io::Result<Option<OwnedHandle>> {
         Ok(None)
     }
 

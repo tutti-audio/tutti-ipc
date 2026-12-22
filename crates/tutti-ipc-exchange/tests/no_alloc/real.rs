@@ -105,6 +105,22 @@ fn a_wait_that_times_out_and_a_poll_do_not_allocate() {
 }
 
 #[test]
+fn disconnecting_and_restarting_do_not_allocate() {
+    let (mut requester, _responder) = channel(Layout::new(8, 8, 2).unwrap()).unwrap();
+    let seq = requester.send(&[1]).unwrap();
+    let mut buf = [0; 8];
+    let (_, events) = count(|| {
+        let handle = requester.disconnect_handle();
+        handle.clone().disconnect();
+        let _ = requester.recv_timeout(seq, GUARD, &mut buf);
+        let _ = requester.send(&[2]);
+        requester.restart();
+        let _ = requester.send(&[3]);
+    });
+    assert_eq!(events, 0);
+}
+
+#[test]
 fn the_counter_sees_an_allocation() {
     let (_, events) = count(|| std::hint::black_box(Box::new(7u64)));
     assert!(events >= 1, "a Box is an allocation and a free");

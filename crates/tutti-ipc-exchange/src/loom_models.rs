@@ -54,12 +54,20 @@
 //!   `try_recv` delivers `[99; 16]` as the answer to the new request, which the model's
 //!   `[77; 16]` check rejects. Removing the epoch from the stamp compare instead is caught by the
 //!   model above.
+//! - `a_disconnect_ends_a_wait_that_is_just_beginning`: the disconnect runs while the requester is
+//!   anywhere between its first look and its sleep. Its reply channel is `Level`, which sleeps until
+//!   notified and publishes what came before the notification, as the real one does, so a lost
+//!   wake is a deadlock: `disconnect` without its `notify`, or with the `notify` before the flag
+//!   is raised.
+//! - `a_reply_seen_by_the_disconnecting_thread_is_not_lost`: `Release` weakened to `Relaxed` in
+//!   `disconnect`'s `fetch_max`, or `Acquire` to `Relaxed` in the flag's load (the flag seen before
+//!   the reply made ahead of it: `Disconnected` for a request that was answered).
 //!
 //! The models run with `LOOM_MAX_PREEMPTIONS=3` (CI sets it); the unbounded search is far longer.
 
 use std::time::{Duration, Instant};
 
-use loom::sync::Arc;
+use loom::sync::{Arc, Condvar, Mutex};
 use loom::thread;
 
 use crate::core::{Idle, Miss, Requester, Responder};
@@ -306,5 +314,77 @@ fn a_restart_between_the_check_and_the_write_never_tears_a_reply() {
             Ok(n) => assert_eq!((n, out), (16, [77; 16]), "the new responder's reply, whole"),
             Err(miss) => assert!(matches!(miss, Miss::NotYet | Miss::Skipped), "{miss:?}"),
         }
+    });
+}
+
+/// A notification level that really sleeps: what `tutti-ipc-notify` promises its users, and no
+/// more (the lock orders what came before a notification with the wait that consumes it).
+#[derive(Clone)]
+struct Level(Arc<(Mutex<bool>, Condvar)>);
+
+impl Level {
+    fn new() -> Level {
+        Level(Arc::new((Mutex::new(false), Condvar::new())))
+    }
+}
+
+impl Notify for Level {
+    fn notify(&self) {
+        *self.0.0.lock().unwrap() = true;
+        self.0.1.notify_one();
+    }
+}
+
+impl Listen for Level {
+    fn wait(&self, _deadline: Instant) -> Wake {
+        let mut notified = self.0.0.lock().unwrap();
+        while !*notified {
+            notified = self.0.1.wait(notified).unwrap();
+        }
+        *notified = false;
+        Wake::Notified
+    }
+}
+
+#[test]
+fn a_disconnect_ends_a_wait_that_is_just_beginning() {
+    loom::model(|| {
+        let (mem, request, reply) = (Shared::new(), Level::new(), Level::new());
+        let mut requester = Requester::new(mem, request, reply.clone(), SHAPE);
+        let seq = requester.send(&[1; 16]).unwrap();
+        let handle = requester.disconnect_handle(reply);
+        let thread = thread::spawn(move || handle.disconnect());
+        let mut out = [0; 16];
+        // Nothing answers and the channel never times out: only the disconnect ends this.
+        let far = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(
+            requester.recv_deadline(seq, far, &mut out),
+            Err(Miss::Disconnected)
+        );
+        thread.join().unwrap();
+    });
+}
+
+#[test]
+fn a_reply_seen_by_the_disconnecting_thread_is_not_lost() {
+    loom::model(|| {
+        let (mut requester, mut responder) = ends();
+        let seq = requester.send(&[1; 16]).unwrap();
+        let mut buf = [0; 16];
+        let taken = responder.try_recv(&mut buf).unwrap();
+        let handle = requester.disconnect_handle(ModelChannel::new(0));
+        // One thread stands for the responder's last reply and then its exit being seen.
+        let thread = thread::spawn(move || {
+            responder.reply(taken.seq, &[11; 16]).unwrap();
+            handle.disconnect();
+            // A killed responder says nothing: it is not dropped until the requester has looked.
+            responder
+        });
+        let mut out = [0; 16];
+        match requester.try_recv(seq, &mut out) {
+            Ok(n) => assert_eq!((n, out), (16, [11; 16])),
+            Err(miss) => assert_eq!(miss, Miss::NotYet),
+        }
+        drop(thread.join().unwrap());
     });
 }

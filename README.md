@@ -36,6 +36,11 @@ For two processes, make the `Requester` with `Requester::create`, call
 child `handles.to_string()` (a line on its standard input, say), and open the other end there with
 `Responder::open(line.trim().parse()?, layout)`.
 
+A child that is already running is sent `requester.try_clone_to_owned()?` in a message instead
+(`SCM_RIGHTS` on Unix, `DuplicateHandle` on Windows) and calls `Responder::open_owned`, which leaves
+nothing open once the responder is dropped. The thread that sees a child exit ends the requester's
+waits with `requester.disconnect_handle()`.
+
 ## Licence
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

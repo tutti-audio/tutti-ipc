@@ -12,7 +12,7 @@ pub enum SendError {
         /// The layout's limit.
         max: usize,
     },
-    /// The responder was dropped.
+    /// The responder was dropped or [disconnected](crate::DisconnectHandle).
     #[error("the responder is gone")]
     Disconnected,
 }
@@ -113,6 +113,13 @@ pub enum OpenError {
     /// The region is too small for the layout.
     #[error("the region is too small for the layout")]
     Range(#[from] RangeError),
+    /// The list of owned handles is not the length an exchange's is (one, or three with the
+    /// Windows events).
+    #[error("an exchange is not {found} handles")]
+    Handles {
+        /// The number of handles given.
+        found: usize,
+    },
 }
 
 /// Why an exchange could not be shared with a child.

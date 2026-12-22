@@ -19,7 +19,7 @@ const VERSION: u32 = 1;
 #[non_exhaustive]
 pub enum LayoutError {
     /// The depth is not a power of two from [`Layout::MIN_DEPTH`] to [`Layout::MAX_DEPTH`].
-    #[error("depth {depth} is not a power of two from 8 to 64")]
+    #[error("depth {depth} is not a power of two from 2 to 64")]
     Depth {
         /// The refused depth.
         depth: usize,
@@ -40,6 +40,10 @@ pub enum LayoutError {
 ///
 /// The ring of `depth` slots lets `depth - 1` requests be outstanding before the oldest slot is
 /// reused; a reply whose slot was reused reads as [`Skipped`](crate::RecvReplyTimeoutError::Skipped).
+/// The region is `depth` times a request and a reply (plus headers), and every slot is touched as
+/// the numbers go round, so large payloads want the smallest depth: 2, for one request in flight
+/// and one sent after a wait on it gave up. A responder still copying a request loses that copy
+/// once `depth` more have been sent, and takes a newer one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Layout {
     request_len: usize,
@@ -61,7 +65,7 @@ const fn round_up(n: usize, to: usize) -> usize {
 
 impl Layout {
     /// The fewest slots a ring has.
-    pub const MIN_DEPTH: usize = 8;
+    pub const MIN_DEPTH: usize = 2;
     /// The most slots a ring has.
     pub const MAX_DEPTH: usize = 64;
     /// The longest request or reply, in bytes.
@@ -72,7 +76,7 @@ impl Layout {
     ///
     /// # Errors
     ///
-    /// [`LayoutError::Depth`] unless `depth` is a power of two from 8 to 64 (so a wrapping
+    /// [`LayoutError::Depth`] unless `depth` is a power of two from 2 to 64 (so a wrapping
     /// sequence number maps to the same slot on both sides across the wrap);
     /// [`LayoutError::TooLong`] for a payload above [`Layout::MAX_PAYLOAD`].
     pub fn new(request_len: usize, reply_len: usize, depth: usize) -> Result<Layout, LayoutError> {
@@ -180,11 +184,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn depth_is_a_power_of_two_from_8_to_64() {
-        for depth in [8, 16, 32, 64] {
+    fn depth_is_a_power_of_two_from_2_to_64() {
+        for depth in [2, 4, 8, 16, 32, 64] {
             assert!(Layout::new(8, 8, depth).is_ok());
         }
-        for depth in [0, 1, 4, 7, 9, 12, 100, 128] {
+        for depth in [0, 1, 3, 7, 9, 12, 100, 128] {
             assert_eq!(Layout::new(8, 8, depth), Err(LayoutError::Depth { depth }));
         }
     }
@@ -200,10 +204,11 @@ mod tests {
 
     #[test]
     fn slots_do_not_overlap_and_fit_the_region() {
-        for (request, reply) in [(0, 0), (1, 1), (7, 9), (64, 64), (1000, 3)] {
-            let layout = Layout::new(request, reply, 8).unwrap();
+        for (request, reply, depth) in [(0, 0, 8), (1, 1, 8), (7, 9, 2), (64, 64, 8), (1000, 3, 2)]
+        {
+            let layout = Layout::new(request, reply, depth).unwrap();
             let mut parts = Vec::new();
-            for slot in 0..8 {
+            for slot in 0..depth {
                 parts.push((
                     layout.request_stamp(slot),
                     layout.request_payload(slot) + request,
@@ -216,7 +221,7 @@ mod tests {
             }
             assert!(parts[0].0 >= HEADER);
             assert!(parts.last().unwrap().1 <= layout.region_len());
-            for slot in 0..8 {
+            for slot in 0..depth {
                 assert_eq!(
                     layout.request_stamp(slot) % 64,
                     0,

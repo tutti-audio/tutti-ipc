@@ -12,6 +12,8 @@
 //! - **Deadlines.** Every wait ends at the deadline the caller gives, whatever the other process
 //!   does, including when it is killed. A deadline of "now" is the non-blocking form: there are no
 //!   modes.
+//! - **A death seen elsewhere ends the wait.** A killed responder says nothing itself; the thread
+//!   that sees it exit ends the requester's waits at once with a [`DisconnectHandle`].
 //! - **Whole replies to the asked request.** The reply copied out is checked after the copy: a
 //!   slot overwritten while it was read is thrown away and counted, and a reply to any other
 //!   request, or of an earlier epoch, is never returned.
@@ -32,7 +34,13 @@
 //!   mistaken for the one it replaces, nor the old one's late replies for the new one's.
 //!
 //! One requester and one responder per exchange; make another exchange for another stream. No call
-//! allocates or takes a lock after the exchange is built. The crate has no `unsafe` code.
+//! that sends, receives, replies, restarts or disconnects allocates or takes a lock. The crate has
+//! no `unsafe` code.
+//!
+//! The responder's end reaches a child process in one of two ways: inherited, through
+//! [`Requester::share_with`] before the spawn and [`Responder::open`]; or, for a child already
+//! running, as owned handles from [`Requester::try_clone_to_owned`], sent in a message and opened
+//! with [`Responder::open_owned`], which leaves nothing open once the responder is dropped.
 //!
 //! In one process (as `mpsc::channel`):
 //!
@@ -82,6 +90,6 @@ pub use error::{
     ShareError, TryRecvReplyError,
 };
 #[cfg(not(loom))]
-pub use exchange::{Handles, Requester, Responder, Share, channel};
+pub use exchange::{DisconnectHandle, Handles, Requester, Responder, Share, channel};
 pub use layout::{Layout, LayoutError};
 pub use types::{Received, RequesterCounts, ResponderCounts, Seq};

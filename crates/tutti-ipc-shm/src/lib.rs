@@ -7,6 +7,11 @@
 //! before using a byte. Nothing names the region in a file system or object namespace, so no
 //! third process can open it.
 //!
+//! A child that is already running is given a region by sending it an [`OwnedHandle`]
+//! ([`try_clone_to_owned`](Region::try_clone_to_owned), then `SCM_RIGHTS` on Unix or
+//! `DuplicateHandle` on Windows), which it opens with [`open_owned`](Region::open_owned). Nothing
+//! of that stays open once the region is dropped.
+//!
 //! The crate knows nothing about what lives in the region. Another process may write any byte at
 //! any moment, so a region is read and written only through atomic cells ([`SharedU32`],
 //! [`SharedU64`]) and by-value copies of checked ranges ([`Region::read`], [`Region::write`]);
@@ -50,3 +55,4 @@ pub use error::{CreateError, OpenError, RangeError, ShareError};
 pub use handle::Handle;
 pub use region::{Format, Region, SharedU32, SharedU64};
 pub use share::Share;
+pub use sys::OwnedHandle;

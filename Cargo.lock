@@ -279,9 +279,11 @@ name = "tutti-ipc-exchange"
 version = "0.1.0"
 dependencies = [
  "loom",
+ "rustix",
  "thiserror",
  "tutti-ipc-notify",
  "tutti-ipc-shm",
+ "windows-sys",
 ]
 
 [[package]]

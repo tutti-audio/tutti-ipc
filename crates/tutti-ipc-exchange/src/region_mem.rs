@@ -6,7 +6,7 @@ use tutti_ipc_shm::{RangeError, Region, SharedU64};
 
 use crate::layout::{EPOCH, Layout, REPLY_HEAD, REQUEST_HEAD, REQUESTER_GONE, RESPONDER_GONE};
 use crate::mem::{Cell, Listen, Mem, Notify, Part, Wake};
-use crate::sync::AtomicU64;
+use crate::sync::{Arc, AtomicU64};
 
 #[derive(Debug)]
 pub(crate) struct RegionMem {
@@ -123,6 +123,12 @@ impl RegionMem {
 }
 
 impl Notify for Notifier {
+    fn notify(&self) {
+        Notifier::notify(self);
+    }
+}
+
+impl Notify for Arc<Notifier> {
     fn notify(&self) {
         Notifier::notify(self);
     }

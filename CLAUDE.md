@@ -33,8 +33,8 @@ empty there (`#![cfg(not(loom))]`, or a wrapper around `two_process/real.rs`).
 
 Three crates, general purpose: they know nothing about plugins or audio. Dependencies point strictly down:
 
-1. `tutti-ipc-shm`: an anonymous region a parent creates and a child opens, a checked header, access
-   only through atomics and by-value copies.
+1. `tutti-ipc-shm`: an anonymous region a parent creates and a child opens (from an inherited handle,
+   or an owned one it was sent), a checked header, access only through atomics and by-value copies.
 2. `tutti-ipc-notify`: `Notifier::notify` and `Listener::wait_*` with a deadline on one word of a region (futex, `os_sync`,
    event). A level, not a count.
 3. `tutti-ipc-exchange`: a deadline request and reply over a region and two notification channels.
@@ -54,7 +54,8 @@ There are no modes: a deadline of "now" is the non-blocking form.
 
 ## Realtime
 
-`notify`, `wait_*`, and every exchange call after construction never allocate, free or take a lock.
+`notify`, `wait_*`, and every exchange call that sends, receives, replies, restarts or disconnects
+never allocates, frees or takes a lock (sharing the exchange with a child is setup and may).
 `tests/no_alloc.rs` in the exchange counts allocations on both ends. A loop is bounded by the ring's
 depth, fixed when the exchange is built.
 

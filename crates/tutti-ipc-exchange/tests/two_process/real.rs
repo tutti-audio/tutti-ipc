@@ -3,7 +3,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use tutti_ipc_exchange::{
-    Handles, Layout, OpenError, RecvReplyTimeoutError, ReplyError, Requester, Responder,
+    Handles, Layout, OpenError, RecvReplyTimeoutError, ReplyError, Requester, Responder, SendError,
 };
 
 /// A wait that must end because of an event gets this long: a hang guard, never a measure.
@@ -82,10 +82,238 @@ fn hold() {
     std::io::stdin().read_line(&mut line).unwrap();
 }
 
+// ---- sending owned handles to a running child ----
+
+/// How owned handles reach a child that is already running: `SCM_RIGHTS` over a socket that is the
+/// child's standard input, with the layout's three numbers as the message's bytes.
+#[cfg(unix)]
+mod transfer {
+    use std::io::{IoSlice, IoSliceMut};
+    use std::mem::MaybeUninit;
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::process::{Child, Command, Stdio};
+
+    use rustix::io::{FdFlags, fcntl_getfd};
+    use rustix::net::{
+        RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+        SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+    };
+    use tutti_ipc_exchange::{Layout, Responder};
+    use tutti_ipc_shm::OwnedHandle;
+
+    pub(super) struct Sender(UnixStream);
+
+    pub(super) fn spawn(command: &mut Command) -> (Child, Sender) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        command.stdin(Stdio::from(OwnedFd::from(theirs)));
+        let child = command.spawn().unwrap();
+        // The command keeps the child's end open until it is given another.
+        command.stdin(Stdio::null());
+        (child, Sender(ours))
+    }
+
+    impl Sender {
+        pub(super) fn send(&mut self, _child: &Child, layout: Layout, handles: Vec<OwnedHandle>) {
+            let mut bytes = [0; 24];
+            for (at, n) in [layout.request_len(), layout.reply_len(), layout.depth()]
+                .into_iter()
+                .enumerate()
+            {
+                bytes[at * 8..][..8].copy_from_slice(&(n as u64).to_le_bytes());
+            }
+            let fds: Vec<BorrowedFd<'_>> = handles.iter().map(AsFd::as_fd).collect();
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
+            let mut ancillary = SendAncillaryBuffer::new(&mut space);
+            assert!(ancillary.push(SendAncillaryMessage::ScmRights(&fds)));
+            let sent = sendmsg(
+                &self.0,
+                &[IoSlice::new(&bytes)],
+                &mut ancillary,
+                SendFlags::empty(),
+            )
+            .unwrap();
+            assert_eq!(sent, bytes.len());
+        }
+    }
+
+    /// The next message, or `None` when the parent closed its end.
+    pub(super) fn receive() -> Option<(Layout, Vec<OwnedHandle>)> {
+        let mut bytes = [0; 24];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
+        let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+        // Without `MSG_CMSG_CLOEXEC` (macOS has none), so what arrives is not close-on-exec.
+        let got = recvmsg(
+            std::io::stdin().as_fd(),
+            &mut [IoSliceMut::new(&mut bytes)],
+            &mut ancillary,
+            RecvFlags::empty(),
+        )
+        .unwrap();
+        if got.bytes == 0 {
+            return None;
+        }
+        assert_eq!(got.bytes, bytes.len());
+        let mut handles = Vec::new();
+        for message in ancillary.drain() {
+            if let RecvAncillaryMessage::ScmRights(fds) = message {
+                handles.extend(fds);
+            }
+        }
+        let n = |at: usize| u64::from_le_bytes(bytes[at * 8..][..8].try_into().unwrap()) as usize;
+        Some((Layout::new(n(0), n(1), n(2)).unwrap(), handles))
+    }
+
+    /// Opens the responder and checks that the descriptor it keeps became close-on-exec.
+    pub(super) fn open(layout: Layout, handles: Vec<OwnedHandle>) -> Responder {
+        let raw: Vec<_> = handles.iter().map(AsRawFd::as_raw_fd).collect();
+        for fd in &handles {
+            assert!(!fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
+        }
+        let responder = Responder::open_owned(handles, layout).unwrap();
+        for raw in raw {
+            // SAFETY: the responder keeps the region's descriptor, the only one on Unix, open.
+            let fd = unsafe { BorrowedFd::borrow_raw(raw) };
+            assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
+        }
+        responder
+    }
+
+    /// The descriptors this process has open (`/dev/fd` is `/proc/self/fd` on Linux).
+    pub(super) fn open_count() -> usize {
+        std::fs::read_dir("/dev/fd").unwrap().count()
+    }
+
+    /// A descriptor count is exact.
+    pub(super) const SLACK: usize = 0;
+}
+
+/// As the Unix one: `DuplicateHandle` into the child, and the numbers as a line on its standard
+/// input.
+#[cfg(windows)]
+mod transfer {
+    use std::io::{BufRead, Write};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::process::{Child, ChildStdin, Command, Stdio};
+
+    use tutti_ipc_exchange::{Layout, Responder};
+    use tutti_ipc_shm::OwnedHandle;
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+
+    pub(super) struct Sender(ChildStdin);
+
+    pub(super) fn spawn(command: &mut Command) -> (Child, Sender) {
+        command.stdin(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        (child, Sender(stdin))
+    }
+
+    impl Sender {
+        pub(super) fn send(&mut self, child: &Child, layout: Layout, handles: Vec<OwnedHandle>) {
+            write!(
+                self.0,
+                "{} {} {}",
+                layout.request_len(),
+                layout.reply_len(),
+                layout.depth()
+            )
+            .unwrap();
+            for handle in handles {
+                let mut copy: HANDLE = std::ptr::null_mut();
+                // SAFETY: both process handles and the source are open; the copy is valid only in
+                // the child, which takes ownership of it.
+                let ok = unsafe {
+                    DuplicateHandle(
+                        GetCurrentProcess(),
+                        handle.as_raw_handle().cast(),
+                        child.as_raw_handle().cast(),
+                        &mut copy,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                };
+                assert_ne!(ok, 0);
+                write!(self.0, " {}", copy as usize).unwrap();
+            }
+            writeln!(self.0).unwrap();
+            self.0.flush().unwrap();
+        }
+    }
+
+    pub(super) fn receive() -> Option<(Layout, Vec<OwnedHandle>)> {
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line).unwrap() == 0 {
+            return None;
+        }
+        let numbers: Vec<usize> = line.split_whitespace().map(|n| n.parse().unwrap()).collect();
+        let handles = numbers[3..]
+            .iter()
+            // SAFETY: the parent duplicated this handle into this process for it to own.
+            .map(|&raw| unsafe { OwnedHandle::from_raw_handle(raw as *mut _) })
+            .collect();
+        Some((
+            Layout::new(numbers[0], numbers[1], numbers[2]).unwrap(),
+            handles,
+        ))
+    }
+
+    pub(super) fn open(layout: Layout, handles: Vec<OwnedHandle>) -> Responder {
+        Responder::open_owned(handles, layout).unwrap()
+    }
+
+    pub(super) fn open_count() -> usize {
+        let mut count = 0;
+        // SAFETY: the pseudo handle of this process and a writable count.
+        let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+        assert_ne!(ok, 0);
+        count as usize
+    }
+
+    /// The system opens and closes handles of its own; a leak here would be three a round.
+    pub(super) const SLACK: usize = 50;
+}
+
+const EXCHANGES: usize = 100;
+
+/// A child that lives on: opens each exchange it is sent, answers one request and drops it.
+fn owned_child() -> i32 {
+    let mut buf = [0; 64];
+    let mut after_first = None;
+    let mut served = 0;
+    while let Some((layout, handles)) = transfer::receive() {
+        let mut responder = transfer::open(layout, handles);
+        let request = responder.recv_timeout(GUARD, &mut buf).unwrap();
+        responder
+            .reply(request.seq, &answer(&buf[..request.len]))
+            .unwrap();
+        // The requester leaves; so does this responder.
+        assert_eq!(
+            responder.recv_timeout(GUARD, &mut buf),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        drop(responder);
+        served += 1;
+        after_first.get_or_insert_with(transfer::open_count);
+    }
+    let after_last = transfer::open_count();
+    let after_first = after_first.unwrap();
+    if served != EXCHANGES || after_last > after_first + transfer::SLACK {
+        eprintln!("{served} served, {after_first} open after the first, {after_last} at the end");
+        return 1;
+    }
+    0
+}
+
 // ---- the children ----
 
 fn child(args: &[String]) -> i32 {
     guard(120);
+    if args[2] == "owned" {
+        return owned_child();
+    }
     let handles: Handles = {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).unwrap();
@@ -308,6 +536,74 @@ fn a_restart_supersedes_the_old_child_and_a_new_one_answers() {
     assert!(new.child.wait().unwrap().success());
 }
 
+fn exchanges_sent_to_a_running_child_leave_nothing_open() {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["child", "owned"]);
+    let (child, mut sender) = transfer::spawn(&mut command);
+    struct Reap(Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = Reap(child);
+    let layout = Layout::new(64, 64, 2).unwrap();
+    let mut after_first = None;
+    let mut buf = [0; 64];
+    for i in 0..EXCHANGES {
+        let mut requester = Requester::create(layout).unwrap();
+        sender.send(&child.0, layout, requester.try_clone_to_owned().unwrap());
+        let seq = requester.send(&[i as u8]).unwrap();
+        assert_eq!(requester.recv_timeout(seq, GUARD, &mut buf), Ok(1));
+        assert_eq!(buf[0], i as u8 + 1);
+        drop(requester);
+        after_first.get_or_insert_with(transfer::open_count);
+    }
+    assert!(transfer::open_count() <= after_first.unwrap() + transfer::SLACK);
+    drop(sender);
+    assert!(child.0.wait().unwrap().success());
+}
+
+fn a_disconnect_ends_the_wait_on_a_killed_child() {
+    let mut requester = Requester::create(layout()).unwrap();
+    let mut old = spawn_child(&requester, "hang");
+    let seq = requester.send(&[1]).unwrap();
+    assert_eq!(old.line_from_child(), "took");
+    let handle = requester.disconnect_handle();
+    let watched = handle.clone();
+    let (done, waited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0; 64];
+        let far = Instant::now() + Duration::from_secs(3600);
+        let result = requester.recv_deadline(seq, far, &mut buf);
+        done.send((requester, result)).unwrap();
+    });
+    let watcher = std::thread::spawn(move || {
+        old.child.kill().unwrap();
+        old.child.wait().unwrap();
+        watched.disconnect();
+    });
+    let (mut requester, result) = waited
+        .recv_timeout(GUARD)
+        .expect("the disconnect ends an hour's wait");
+    watcher.join().unwrap();
+    assert_eq!(result, Err(RecvReplyTimeoutError::Disconnected));
+    assert_eq!(requester.send(&[2]), Err(SendError::Disconnected));
+
+    // The replacement is served, whatever the old handle still does.
+    requester.restart();
+    let mut new = spawn_child(&requester, "echo");
+    assert_eq!(new.line_from_child(), "ready");
+    handle.disconnect();
+    let mut buf = [0; 64];
+    let again = requester.send(&[7]).unwrap();
+    assert_eq!(requester.recv_timeout(again, GUARD, &mut buf), Ok(1));
+    assert_eq!(buf[0], 8);
+    drop(requester);
+    assert!(new.child.wait().unwrap().success());
+}
+
 fn a_child_of_another_layout_is_refused() {
     let requester = Requester::create(layout()).unwrap();
     let mut child = spawn_child(&requester, "wrong-layout");
@@ -340,6 +636,14 @@ fn main() {
         (
             "a_restart_supersedes_the_old_child_and_a_new_one_answers",
             a_restart_supersedes_the_old_child_and_a_new_one_answers,
+        ),
+        (
+            "exchanges_sent_to_a_running_child_leave_nothing_open",
+            exchanges_sent_to_a_running_child_leave_nothing_open,
+        ),
+        (
+            "a_disconnect_ends_the_wait_on_a_killed_child",
+            a_disconnect_ends_the_wait_on_a_killed_child,
         ),
         (
             "a_child_of_another_layout_is_refused",
