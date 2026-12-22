@@ -40,7 +40,7 @@ pub fn channel(max_len: usize) -> io::Result<(HandleSender, Receiver, ChildEnd)>
 ///
 /// When the numbers are not the channel's handles in this process, or were opened already.
 pub fn open(handles: Handles, max_len: usize) -> io::Result<(Sender, HandleReceiver)> {
-    let (writer, reader) = sys::open(handles.first, handles.second)?;
+    let (writer, reader) = sys::open(handles.read, handles.write)?;
     Ok((
         Sender(Out::new(writer)),
         HandleReceiver(In::new(reader, max_len)),

@@ -233,6 +233,8 @@ fn child(role: &str) {
         }
         "drops-sender" => {
             let (sender, mut receiver) = child_open(handles, MAX);
+            // Alive throughout: it must not keep what is dropped open.
+            let _shutdown = receiver.shutdown_handle();
             drop(sender);
             let mut message = Vec::new();
             receiver.recv(&mut message).unwrap();
@@ -240,22 +242,43 @@ fn child(role: &str) {
         }
         "drops-receiver" => {
             let (mut sender, receiver) = child_open(handles, MAX);
+            let _shutdown = receiver.shutdown_handle();
             drop(receiver);
             println!("dropped");
             read_line();
             sender.send(b"still here").unwrap();
         }
-        "twice" => {
-            let (mut sender, _receiver) = child_open(handles, MAX);
-            assert!(open(handles, MAX).is_err(), "opened twice");
-            for text in ["0", "1", "999999", "999999:999998"] {
-                assert!(open(text.parse().unwrap(), MAX).is_err(), "{text}");
-            }
-            sender.send(b"once").unwrap();
-        }
+        "twice" => twice_child(&text),
         "raw" => raw_child(&text),
         other => panic!("unknown child {other}"),
     }
+}
+
+/// Refuses what is not the channel's two handles without taking either, then opens them once.
+fn twice_child(text: &str) {
+    let (read, write) = text.split_once(':').unwrap();
+    let refused = |text: String| {
+        assert!(open(text.parse().unwrap(), MAX).is_err(), "{text}");
+    };
+    for one in [read, write] {
+        refused(format!("{one}:{one}"));
+        for other in ["0", "999999"] {
+            refused(format!("{one}:{other}"));
+            refused(format!("{other}:{one}"));
+        }
+    }
+    // An inherited descriptor that is no socket.
+    #[cfg(unix)]
+    {
+        // SAFETY: duplicates standard input; the copy is left to the process's exit.
+        let pipe = unsafe { libc::fcntl(0, libc::F_DUPFD, 3) };
+        assert!(pipe > 2);
+        refused(format!("{read}:{pipe}"));
+        refused(format!("{pipe}:{write}"));
+    }
+    let (mut sender, _receiver) = child_open(text.parse().unwrap(), MAX);
+    refused(text.to_owned());
+    sender.send(b"once").unwrap();
 }
 
 fn stream_child(handles: Handles) {

@@ -57,5 +57,5 @@ pub enum RecvError {
 
 /// A text that is not a [`Handles`](crate::Handles).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("expected one handle number, or two separated by ':'")]
+#[error("expected two handle numbers separated by ':'")]
 pub struct ParseHandlesError;

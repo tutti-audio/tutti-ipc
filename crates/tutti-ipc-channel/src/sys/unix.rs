@@ -1,4 +1,5 @@
-//! A socket pair; descriptors travel as `SCM_RIGHTS`.
+//! Two socket pairs, one for each direction, so that dropping a sender or a receiver closes its
+//! descriptor, which the peer is told of. Descriptors travel as `SCM_RIGHTS`.
 
 #![allow(unsafe_code)]
 
@@ -73,16 +74,11 @@ impl Writer {
     }
 }
 
-impl Drop for Writer {
-    fn drop(&mut self) {
-        // The socket stays open while the reader lives; this ends the peer's `recv`.
-        let _ = shutdown(&self.0, Shutdown::Write);
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct Reader {
     socket: Arc<OwnedFd>,
+    /// This side's writer, which a `Stop` ends too.
+    writer: Weak<OwnedFd>,
     arrived: Vec<OwnedFd>,
 }
 
@@ -91,19 +87,14 @@ impl Reader {
     pub(crate) fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(ROOM))];
         let mut control = RecvAncillaryBuffer::new(&mut space);
-        let received = match retry_on_intr(|| {
+        let received = retry_on_intr(|| {
             recvmsg(
                 &self.socket,
                 &mut [IoSliceMut::new(buf)],
                 &mut control,
                 RECV_FLAGS,
             )
-        }) {
-            Ok(received) => received,
-            // The peer closed with something of ours unread.
-            Err(Errno::CONNRESET) => return Ok(0),
-            Err(error) => return Err(error.into()),
-        };
+        })?;
         for message in control.drain() {
             if let RecvAncillaryMessage::ScmRights(fds) = message {
                 for fd in fds {
@@ -132,99 +123,108 @@ impl Reader {
     }
 
     pub(crate) fn stop(&self) -> Stop {
-        Stop(Arc::downgrade(&self.socket))
+        Stop([Arc::downgrade(&self.socket), self.writer.clone()])
     }
 }
 
-impl Drop for Reader {
-    fn drop(&mut self) {
-        // The socket stays open while the writer lives; this ends the peer's `send`.
-        let _ = shutdown(&self.socket, Shutdown::Read);
-    }
-}
-
+/// Both sockets of one side, without keeping either open.
 #[derive(Clone, Debug)]
-pub(crate) struct Stop(Weak<OwnedFd>);
+pub(crate) struct Stop([Weak<OwnedFd>; 2]);
 
 impl Stop {
     pub(crate) fn stop(&self) {
-        if let Some(socket) = self.0.upgrade() {
+        for socket in self.0.iter().filter_map(Weak::upgrade) {
             // Fails only when there is nothing left to end.
             let _ = shutdown(&socket, Shutdown::Both);
         }
     }
 }
 
-fn ends(socket: OwnedFd) -> (Writer, Reader) {
-    let socket = Arc::new(socket);
+fn ends(read: OwnedFd, write: OwnedFd) -> (Writer, Reader) {
+    let writer = Arc::new(write);
     let reader = Reader {
-        socket: socket.clone(),
+        socket: Arc::new(read),
+        writer: Arc::downgrade(&writer),
         arrived: Vec::new(),
     };
-    (Writer(socket), reader)
+    (Writer(writer), reader)
 }
 
-/// The child's socket, held only here: the closure in the `Command` sees it through a `Weak`, so
-/// the parent's copy closes when the `Share` does, however long the `Command` lives.
+/// The child's sockets, the one it reads and the one it writes. They are held only here: the
+/// closure in the `Command` sees them through a `Weak`, so the parent's copies close when the
+/// `Share` does, however long the `Command` lives.
 #[derive(Debug)]
-pub(crate) struct ChildEnd(OwnedFd);
+pub(crate) struct ChildEnd {
+    read: OwnedFd,
+    write: OwnedFd,
+}
 
-pub(crate) fn pair() -> io::Result<(Writer, Reader, ChildEnd)> {
+/// A connected pair, close-on-exec, that raises no `SIGPIPE`.
+fn stream_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     #[cfg(target_os = "linux")]
     let flags = SocketFlags::CLOEXEC;
     #[cfg(not(target_os = "linux"))]
     let flags = SocketFlags::empty();
-    let (parent, child) = socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
+    let pair = socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
     #[cfg(target_os = "macos")]
-    for socket in [&parent, &child] {
+    for socket in [&pair.0, &pair.1] {
         fcntl_setfd(socket, FdFlags::CLOEXEC)?;
         sockopt::set_socket_nosigpipe(socket, true)?;
     }
+    Ok(pair)
+}
+
+pub(crate) fn pair() -> io::Result<(Writer, Reader, ChildEnd)> {
+    let (to_child, child_read) = stream_pair()?;
+    let (from_child, child_write) = stream_pair()?;
     // Above the standard streams, which the spawn overwrites in the child before it runs.
-    let child = fcntl_dupfd_cloexec(&child, 3)?;
-    let (writer, reader) = ends(parent);
-    Ok((writer, reader, ChildEnd(child)))
+    let child = ChildEnd {
+        read: fcntl_dupfd_cloexec(&child_read, 3)?,
+        write: fcntl_dupfd_cloexec(&child_write, 3)?,
+    };
+    let (writer, reader) = ends(from_child, to_child);
+    Ok((writer, reader, child))
 }
 
 impl ChildEnd {
     pub(crate) fn share_with(self, command: &mut Command) -> Share {
-        let socket = Arc::new(self.0);
-        let weak = Arc::downgrade(&socket);
+        let end = Arc::new(self);
+        let weak = Arc::downgrade(&end);
         // SAFETY: the closure runs in the forked child before `exec`. It upgrades a `Weak` (an
         // atomic count, never the last one dropped there) and calls `fcntl`, which is
         // async-signal-safe; it allocates nothing and takes no lock.
         unsafe {
             command.pre_exec(move || {
                 // Gone once the share is finished: a later spawn gets nothing.
-                if let Some(socket) = weak.upgrade() {
-                    fcntl_setfd(&*socket, FdFlags::empty())?;
+                if let Some(end) = weak.upgrade() {
+                    fcntl_setfd(&end.read, FdFlags::empty())?;
+                    fcntl_setfd(&end.write, FdFlags::empty())?;
                 }
                 Ok(())
             });
         }
-        Share(socket)
+        Share(end)
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct Share(Arc<OwnedFd>);
+pub(crate) struct Share(Arc<ChildEnd>);
 
 impl Share {
-    pub(crate) fn handles(self, _child: &Child) -> Result<(Handle, Option<Handle>), ShareError> {
-        Ok((Handle::new(self.0.as_raw_fd() as u64), None))
+    pub(crate) fn handles(self, _child: &Child) -> Result<(Handle, Handle), ShareError> {
+        let number = |fd: &OwnedFd| Handle::new(fd.as_raw_fd() as u64);
+        Ok((number(&self.0.read), number(&self.0.write)))
     }
 }
 
-/// Takes the inherited socket. An inherited descriptor has close-on-exec clear, which no
-/// descriptor std or this crate opens has, so setting it here marks the number as taken.
-pub(crate) fn open(first: Handle, second: Option<Handle>) -> io::Result<(Writer, Reader)> {
-    static TAKING: Mutex<()> = Mutex::new(());
+/// A descriptor this process inherited and has not taken: an open stream socket with close-on-exec
+/// clear, which no descriptor std or this crate opens has.
+fn inherited(handle: Handle) -> io::Result<i32> {
     let refused = |why| io::Error::new(io::ErrorKind::InvalidInput, why);
-    let raw = i32::try_from(first.get())
+    let raw = i32::try_from(handle.get())
         .ok()
-        .filter(|&raw| raw > 2 && second.is_none())
-        .ok_or_else(|| refused("not a channel's handles"))?;
-    let _taking = TAKING.lock().unwrap_or_else(PoisonError::into_inner);
+        .filter(|&raw| raw > 2)
+        .ok_or_else(|| refused("not a channel's handle"))?;
     // SAFETY: the borrow only reads the descriptor's flags and socket type; a number that names
     // no open descriptor fails with `EBADF`.
     let borrowed = unsafe { BorrowedFd::borrow_raw(raw) };
@@ -234,9 +234,34 @@ pub(crate) fn open(first: Handle, second: Option<Handle>) -> io::Result<(Writer,
     if sockopt::socket_type(borrowed)? != SocketType::STREAM {
         return Err(refused("not a stream socket"));
     }
-    fcntl_setfd(borrowed, FdFlags::CLOEXEC)?;
-    // SAFETY: an open socket that was inheritable until the line above, under the lock: it came
-    // from the parent and nothing in this process owns it.
+    Ok(raw)
+}
+
+/// Takes an `inherited` descriptor; setting close-on-exec marks the number as taken.
+///
+/// # Safety
+///
+/// `inherited` returned `raw`, and nothing has taken it since.
+unsafe fn take(raw: i32) -> io::Result<OwnedFd> {
+    // SAFETY: an open socket that was inheritable until this call: it came from the parent and
+    // nothing in this process owns it.
     let socket = unsafe { OwnedFd::from_raw_fd(raw) };
-    Ok(ends(socket))
+    fcntl_setfd(&socket, FdFlags::CLOEXEC)?;
+    Ok(socket)
+}
+
+/// Takes the two inherited sockets, both or neither.
+pub(crate) fn open(read: Handle, write: Handle) -> io::Result<(Writer, Reader)> {
+    static TAKING: Mutex<()> = Mutex::new(());
+    let _taking = TAKING.lock().unwrap_or_else(PoisonError::into_inner);
+    if read == write {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "one handle for both directions",
+        ));
+    }
+    let (read, write) = (inherited(read)?, inherited(write)?);
+    // SAFETY: both checked just now, distinct, and the lock keeps another `open` out.
+    let (read, write) = unsafe { (take(read)?, take(write)?) };
+    Ok(ends(read, write))
 }

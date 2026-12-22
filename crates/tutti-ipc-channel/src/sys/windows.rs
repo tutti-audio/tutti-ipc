@@ -420,13 +420,13 @@ pub(crate) struct Share(ChildEnd);
 
 impl Share {
     /// Duplicates the child's ends into it and closes them here, so that its exit ends the pipes.
-    pub(crate) fn handles(self, child: &Child) -> Result<(Handle, Option<Handle>), ShareError> {
+    pub(crate) fn handles(self, child: &Child) -> Result<(Handle, Handle), ShareError> {
         let read = tutti_ipc_shm::Share::from_handle(self.0.read).handle(child)?;
         let write = tutti_ipc_shm::Share::from_handle(self.0.write).handle(child)?;
         let process = child.as_handle().try_clone_to_owned()?;
         // Set once: a share is consumed by this.
         let _ = self.0.child.set(process);
-        Ok((read, Some(write)))
+        Ok((read, write))
     }
 }
 
@@ -468,16 +468,15 @@ fn is_ours(handle: HANDLE) -> bool {
         .starts_with(PREFIX)
 }
 
-pub(crate) fn open(first: Handle, second: Option<Handle>) -> io::Result<(Writer, Reader)> {
+pub(crate) fn open(read: Handle, write: Handle) -> io::Result<(Writer, Reader)> {
     let refused = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a channel's handles, or opened already",
         )
     };
-    let second = second.ok_or_else(refused)?;
     let value = |handle: Handle| usize::try_from(handle.get()).map_err(|_| refused());
-    let (read, write) = (value(first)?, value(second)?);
+    let (read, write) = (value(read)?, value(write)?);
     let stop = Arc::new(event()?);
     let (read, write) = {
         let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);

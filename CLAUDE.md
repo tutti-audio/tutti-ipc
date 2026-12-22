@@ -38,7 +38,7 @@ Four crates, general purpose: they know nothing about plugins or audio. Dependen
 2. `tutti-ipc-notify`: `Notifier::notify` and `Listener::wait_*` with a deadline on one word of a region (futex, `os_sync`,
    event). A level, not a count.
 3. `tutti-ipc-exchange`: a deadline request and reply over a region and two notification channels.
-4. `tutti-ipc-channel`: ordered, blocking messages both ways over a socket pair or named pipes, with
+4. `tutti-ipc-channel`: ordered, blocking messages both ways over a socket pair or a named pipe for each direction, with
    handles from parent to child. Depends on `tutti-ipc-shm` alone, for `Handle`, `OwnedHandle` and the Windows `Share`; its test sends
    an exchange over it (`tutti-ipc-exchange`, a dev-dependency).
 

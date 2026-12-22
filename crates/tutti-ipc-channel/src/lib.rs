@@ -10,6 +10,8 @@
 //! no threads and no serialisation here. Each sender and receiver is [`Send`], so one thread can
 //! send while another receives. Neither direction waits for the other.
 //!
+//! It is a socket pair (Unix) or a named pipe (Windows) for each direction.
+//!
 //! The channel is not on the child's standard streams, so code in the child that prints or reads
 //! cannot touch it.
 //!

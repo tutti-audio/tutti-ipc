@@ -24,7 +24,7 @@ impl ChildEnd {
 
 /// An end on its way to a child: spawn the `Command`, then call [`handles`](Share::handles) once.
 ///
-/// - Unix: the child inherits one socket at the number it has here.
+/// - Unix: the child inherits two sockets at the numbers they have here.
 /// - Windows: nothing is inherited; `handles` duplicates two pipe handles into the child.
 ///
 /// The parent keeps its copy of the child's end until this is finished or dropped, so until then
@@ -42,28 +42,24 @@ impl Share {
     /// [`ShareError::Io`] on Windows when the system refuses to duplicate a handle into the child,
     /// for example because it has already exited.
     pub fn handles(self, child: &Child) -> Result<Handles, ShareError> {
-        let (first, second) = self.0.handles(child)?;
-        Ok(Handles { first, second })
+        let (read, write) = self.0.handles(child)?;
+        Ok(Handles { read, write })
     }
 }
 
 /// The numbers of the handles a child opens its end from, meaningful only in that child.
 ///
-/// Displays as a decimal number (Unix) or two separated by `:` (Windows: the one the child reads,
-/// then the one it writes); [`FromStr`] reads it back.
+/// Displays as two decimal numbers separated by `:`, the one the child reads and then the one it
+/// writes; [`FromStr`] reads it back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Handles {
-    pub(crate) first: Handle,
-    pub(crate) second: Option<Handle>,
+    pub(crate) read: Handle,
+    pub(crate) write: Handle,
 }
 
 impl fmt::Display for Handles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.first.fmt(f)?;
-        if let Some(second) = self.second {
-            write!(f, ":{second}")?;
-        }
-        Ok(())
+        write!(f, "{}:{}", self.read, self.write)
     }
 }
 
@@ -72,13 +68,10 @@ impl FromStr for Handles {
 
     fn from_str(s: &str) -> Result<Handles, Self::Err> {
         let number = |part: &str| part.parse::<Handle>().map_err(|_| ParseHandlesError);
-        let (first, second) = match s.split_once(':') {
-            Some((first, second)) => (first, Some(number(second)?)),
-            None => (s, None),
-        };
+        let (read, write) = s.split_once(':').ok_or(ParseHandlesError)?;
         Ok(Handles {
-            first: number(first)?,
-            second,
+            read: number(read)?,
+            write: number(write)?,
         })
     }
 }
@@ -89,10 +82,8 @@ mod tests {
 
     #[test]
     fn text_round_trips() {
-        for text in ["5", "12:16"] {
-            assert_eq!(text.parse::<Handles>().unwrap().to_string(), text);
-        }
-        for text in ["", "x", "1:", ":1", "1:2:3"] {
+        assert_eq!("12:16".parse::<Handles>().unwrap().to_string(), "12:16");
+        for text in ["", "x", "5", "1:", ":1", "1:2:3"] {
             assert!(text.parse::<Handles>().is_err(), "{text:?}");
         }
     }
