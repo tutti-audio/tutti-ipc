@@ -158,9 +158,8 @@ impl Notifier {
 /// - macOS 15 and later: `os_sync_wait_on_address_with_timeout` and `os_sync_wake_by_address_any`
 ///   on the word, with `OS_SYNC_WAIT_ON_ADDRESS_SHARED`.
 /// - Windows: an auto-reset event, duplicated into the child's process (each end holds its own
-///   handle to it). A timeout is a whole number of milliseconds, rounded up, and a timed-out wait returns
-///   when the system timer next ticks (15.6 ms by default; less if the process raised the timer
-///   resolution with `timeBeginPeriod`).
+///   handle to it). A timeout is a high-resolution waitable timer. Before Windows 10 version 1803, which
+///   has none, a timed-out wait returns when the system timer next ticks (15.6 ms by default).
 ///
 /// Unlike `tutti-rt-notify`'s `Listener::notified()`, which is a future, these methods block the
 /// thread: they are for a thread that may wait (a host's audio thread waiting a bounded time for
