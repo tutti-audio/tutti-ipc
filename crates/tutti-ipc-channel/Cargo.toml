@@ -1,0 +1,46 @@
+[package]
+name = "tutti-ipc-channel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Ordered messages both ways between a parent process and the child it spawns, with handles passed from parent to child"
+license.workspace = true
+repository.workspace = true
+exclude.workspace = true
+keywords = ["ipc", "channel", "socketpair", "scm-rights", "named-pipe"]
+readme = "README.md"
+categories = ["os", "concurrency"]
+
+[lints]
+workspace = true
+
+[dependencies]
+tutti-ipc-shm.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["net"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[[test]]
+name = "two_process"
+harness = false
+
+[dev-dependencies]
+tutti-ipc-exchange = { path = "../tutti-ipc-exchange" }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2.191"
+rustix = { workspace = true, features = ["net"] }

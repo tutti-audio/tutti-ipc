@@ -31,22 +31,27 @@ empty there (`#![cfg(not(loom))]`, or a wrapper around `two_process/real.rs`).
 
 ## Scope and layering
 
-Three crates, general purpose: they know nothing about plugins or audio. Dependencies point strictly down:
+Four crates, general purpose: they know nothing about plugins or audio. Dependencies point strictly down:
 
 1. `tutti-ipc-shm`: an anonymous region a parent creates and a child opens (from an inherited handle,
    or an owned one it was sent), a checked header, access only through atomics and by-value copies.
 2. `tutti-ipc-notify`: `Notifier::notify` and `Listener::wait_*` with a deadline on one word of a region (futex, `os_sync`,
    event). A level, not a count.
 3. `tutti-ipc-exchange`: a deadline request and reply over a region and two notification channels.
+4. `tutti-ipc-channel`: ordered, blocking messages both ways over a socket pair or named pipes, with
+   handles from parent to child. Depends on `tutti-ipc-shm` alone, for `Handle`, `OwnedHandle` and the Windows `Share`; its test sends
+   an exchange over it (`tutti-ipc-exchange`, a dev-dependency).
 
 Supported: Linux, macOS 15 and later (no `dlsym`, no fallback), Windows. The crates are native only, so
 std's `Instant` is the clock (`#![allow(clippy::disallowed_types)]` at the crate root, with the reason).
-There are no modes: a deadline of "now" is the non-blocking form.
+There are no modes: a deadline of "now" is the non-blocking form. `tutti-ipc-channel` is the
+exception: its `send` and `recv` block without a deadline, end when the peer is gone or on shutdown,
+and are not for an audio thread.
 
 ## Unsafe
 
 - `tutti-ipc-exchange` is `#![forbid(unsafe_code)]`.
-- `tutti-ipc-shm` and `tutti-ipc-notify` are `#![deny(unsafe_code)]` and allow it only in `src/sys/*`
+- `tutti-ipc-shm`, `tutti-ipc-notify` and `tutti-ipc-channel` are `#![deny(unsafe_code)]` and allow it only in `src/sys/*`
   (the OS calls) and, for the shm crate, `src/region.rs` (atomic cell views of the mapping).
 - Every `unsafe` block states its contract in a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks`).
 - A byte another process may write is read and written through atomics, never a plain copy and never a

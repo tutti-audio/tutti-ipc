@@ -275,6 +275,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tutti-ipc-channel"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "thiserror",
+ "tutti-ipc-exchange",
+ "tutti-ipc-shm",
+ "windows-sys",
+]
+
+[[package]]
 name = "tutti-ipc-exchange"
 version = "0.1.0"
 dependencies = [
