@@ -78,8 +78,13 @@ impl<W: Notify> Disconnect<W> {
     }
 }
 
+/// The slot of `seq` in a ring of `depth` slots. A depth is a power of two ([`Layout::new`]
+/// refuses any other), so the mask is the remainder, without a division.
+///
+/// [`Layout::new`]: crate::Layout::new
 fn slot_of(seq: u32, depth: usize) -> usize {
-    seq as usize % depth
+    debug_assert!(depth.is_power_of_two());
+    seq as usize & (depth - 1)
 }
 
 #[derive(Debug)]
