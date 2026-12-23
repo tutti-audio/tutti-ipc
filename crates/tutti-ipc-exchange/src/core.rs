@@ -12,6 +12,9 @@
 //!   answered by the time a newer one arrives is not worth answering.
 //! - **Reply:** the responder writes the reply half of the same slot, publishes its stamp, moves
 //!   `ReplyHead` forward (release) and notifies the requester.
+//! - **Words every responder writes:** `ReplyHead` and the responder's "gone" word are moved by
+//!   compare-exchange and only while the writer's epoch is the current one, so a responder that a
+//!   restart superseded never undoes what its replacement stored.
 //! - **Collect:** the requester reads `ReplyHead` first, then the slot. A stamp equal to the one it
 //!   asked for, still equal after the copy, is the reply. Otherwise, if the head is at or past the
 //!   request, the responder moved on or the ring went round: the reply will not come
@@ -176,7 +179,9 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
             .cell(Cell::Epoch)
             .store(u64::from(self.epoch), Ordering::Release);
         self.mem.cell(Cell::RequestHead).store(0, Ordering::Release);
-        self.mem.cell(Cell::ReplyHead).store(0, Ordering::Release);
+        // A swap, as every other write of this word is a compare-exchange: loom orders read-modify-writes
+        // of one word among themselves, but not a plain store against one that races it.
+        self.mem.cell(Cell::ReplyHead).swap(0, Ordering::Release);
         self.next = 1;
         self.generation += 1;
         for entry in &mut self.abandoned {
@@ -511,6 +516,26 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
         }
     }
 
+    /// Stores `new` in a word that every responder of the exchange writes, unless a restart has
+    /// superseded this one or `keeps` says that the value there stays.
+    ///
+    /// The value is loaded `Acquire` before the epoch is looked at: if a later responder stored it,
+    /// its epoch is seen too. The compare-exchange then replaces only that value, so a store made
+    /// after the look is not undone. Bounded, as every loop here is.
+    fn store_unless_superseded(&self, cell: Cell, new: u64, keeps: impl Fn(u64) -> bool) {
+        let word = self.mem.cell(cell);
+        let mut current = word.load(Ordering::Acquire);
+        for _ in 0..2 * self.shape.depth {
+            if self.superseded() || keeps(current) {
+                return;
+            }
+            match word.compare_exchange(current, new, Ordering::Release, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(found) => current = found,
+            }
+        }
+    }
+
     pub(crate) fn reply(&mut self, seq: Seq, reply: &[u8]) -> Result<(), ReplyError> {
         if reply.len() > self.shape.reply_len {
             return Err(ReplyError::TooLong {
@@ -552,12 +577,9 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
         self.mem.write(Part::Reply(slot), reply);
         seqlock::write_end(word, stamp);
         // The head only moves forward: answering an older request after a newer one leaves it.
-        let head = self.mem.cell(Cell::ReplyHead);
-        if seq_in(head.load(Ordering::Relaxed), self.epoch)
-            .is_none_or(|replied| is_after(seq.0, replied))
-        {
-            head.store(stamp, Ordering::Release);
-        }
+        self.store_unless_superseded(Cell::ReplyHead, stamp, |head| {
+            seq_in(head, self.epoch).is_some_and(|replied| !is_after(seq.0, replied))
+        });
         self.reply_notify.notify();
         Ok(())
     }
@@ -565,9 +587,7 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
 
 impl<M: Mem, N: Notify, L: Listen> Drop for Responder<M, N, L> {
     fn drop(&mut self) {
-        self.mem
-            .cell(Cell::ResponderGone)
-            .store(gone(self.epoch), Ordering::Release);
+        self.store_unless_superseded(Cell::ResponderGone, gone(self.epoch), |_| false);
         self.reply_notify.notify();
     }
 }
@@ -576,6 +596,8 @@ impl<M: Mem, N: Notify, L: Listen> Drop for Responder<M, N, L> {
 /// numbers, epochs and counters, which no thread interleaving is needed to reach.
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use std::cell::{self, RefCell};
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
     use std::time::Duration;
@@ -652,6 +674,85 @@ mod tests {
         fn wait(&self, _deadline: Option<Instant>) -> Wake {
             Wake::TimedOut
         }
+    }
+
+    /// [`Words`] that runs a closure inside the next reply's payload write: a responder stopped
+    /// there holds its claim and has passed both of its epoch checks.
+    #[derive(Clone)]
+    struct Stopping(Words, Stop);
+
+    type Stop = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
+
+    impl Mem for Stopping {
+        fn cell(&self, cell: Cell) -> &AtomicU64 {
+            self.0.cell(cell)
+        }
+
+        fn read(&self, part: Part, buf: &mut [u8]) {
+            self.0.read(part, buf);
+        }
+
+        fn write(&self, part: Part, data: &[u8]) {
+            if matches!(part, Part::Reply(_)) {
+                // Taken first: the closure writes a reply of its own.
+                let stopped = self.1.borrow_mut().take();
+                if let Some(stopped) = stopped {
+                    stopped();
+                }
+            }
+            self.0.write(part, data);
+        }
+    }
+
+    #[test]
+    fn a_superseded_responder_leaves_the_new_epochs_reply_head() {
+        let stop = Stop::default();
+        let mem = Stopping(Words::new(SHAPE.depth), stop.clone());
+        let requester = Rc::new(RefCell::new(Requester::new(
+            mem.clone(),
+            Silent,
+            Silent,
+            SHAPE,
+        )));
+        let mut old = Responder::new(mem.clone(), Silent, Silent, SHAPE);
+        let mut buf = [0; 16];
+        let first = requester.borrow_mut().send(&[1]).unwrap();
+        old.try_recv(&mut buf).unwrap();
+
+        let passed_over = Rc::new(cell::Cell::new(None));
+        let (shared, found) = (requester.clone(), passed_over.clone());
+        *stop.borrow_mut() = Some(Box::new(move || {
+            let mut requester = shared.borrow_mut();
+            requester.restart();
+            let mut new = Responder::new(mem, Silent, Silent, SHAPE);
+            requester.send(&[1]).unwrap();
+            let second = requester.send(&[2]).unwrap();
+            let third = requester.send(&[3]).unwrap();
+            let mut buf = [0; 16];
+            assert_eq!(new.try_recv(&mut buf).unwrap().seq, third);
+            new.reply(third, &[3]).unwrap();
+            assert_eq!(requester.try_recv(second, &mut buf), Err(Miss::Skipped));
+            found.set(Some(second));
+        }));
+        old.reply(first, &[9]).unwrap();
+        let second = passed_over.get().expect("the old responder was stopped");
+        assert_eq!(
+            requester.borrow_mut().try_recv(second, &mut buf),
+            Err(Miss::Skipped),
+            "still passed over after the old responder resumed"
+        );
+    }
+
+    #[test]
+    fn a_superseded_responders_drop_leaves_the_new_epochs_gone_word() {
+        let (mut requester, old) = ends();
+        requester.restart();
+        let new = Responder::new(old.mem.clone(), Silent, Silent, old.shape);
+        let seq = requester.send(&[1]).unwrap();
+        drop(new);
+        drop(old);
+        let mut buf = [0; 16];
+        assert_eq!(requester.try_recv(seq, &mut buf), Err(Miss::Disconnected));
     }
 
     /// The smallest ring and the one the other tests were written for.

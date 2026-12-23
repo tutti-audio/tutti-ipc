@@ -54,6 +54,11 @@
 //!   `try_recv` delivers `[99; 16]` as the answer to the new request, which the model's
 //!   `[77; 16]` check rejects. Removing the epoch from the stamp compare instead is caught by the
 //!   model above.
+//! - `an_old_responder_cannot_move_the_reply_head_of_a_new_epoch`: the old responder's reply runs
+//!   against a restart and the new responder's reply, to a later request. A head moved by a load
+//!   and a store, or by a compare-exchange that does not look at the epoch again after loading the
+//!   head, can put the old epoch's stamp over the new one: the passed-over request then answers
+//!   `NotYet` where the model wants `Skipped`.
 //! - `a_disconnect_ends_a_wait_that_is_just_beginning`: the disconnect runs while the requester is
 //!   anywhere between its first look and its sleep. Its reply channel is `Level`, which sleeps until
 //!   notified and publishes what came before the notification, as the real one does, so a lost
@@ -320,6 +325,35 @@ fn a_restart_between_the_check_and_the_write_never_tears_a_reply() {
             Ok(n) => assert_eq!((n, out), (16, [77; 16]), "the new responder's reply, whole"),
             Err(miss) => assert!(matches!(miss, Miss::NotYet | Miss::Skipped), "{miss:?}"),
         }
+    });
+}
+
+#[test]
+fn an_old_responder_cannot_move_the_reply_head_of_a_new_epoch() {
+    loom::model(|| {
+        let (mem, request, reply) = parts();
+        let mut requester = Requester::new(mem.clone(), request.clone(), reply.clone(), SHAPE);
+        let mut old = Responder::new(mem.clone(), request.clone(), reply.clone(), SHAPE);
+        let first = requester.send(&[1; 16]).unwrap();
+        let mut buf = [0; 16];
+        let taken = old.try_recv(&mut buf).unwrap();
+        assert_eq!(taken.seq, first);
+        let thread = thread::spawn(move || {
+            let _ = old.reply(taken.seq, &[99; 16]);
+        });
+        requester.restart();
+        let mut new = Responder::new(mem, request, reply, SHAPE);
+        let passed_over = requester.send(&[2; 16]).unwrap();
+        // A slot the old responder does not touch, so this reply is always made.
+        requester.send(&[3; 16]).unwrap();
+        let taken = new.try_recv(&mut buf).unwrap();
+        new.reply(taken.seq, &[77; 16]).unwrap();
+        thread.join().unwrap();
+        let mut out = [0; 16];
+        assert_eq!(
+            requester.try_recv(passed_over, &mut out),
+            Err(Miss::Skipped)
+        );
     });
 }
 
