@@ -148,8 +148,9 @@ impl Notifier {
 /// does or time runs out.
 ///
 /// A wait takes the notification if there is one and returns at once; otherwise it sleeps in the
-/// system's own primitive, after spinning if [`set_spin`](Listener::set_spin) asks for it. A deadline already past makes no system call. A wait never allocates and
-/// never takes a lock. Use one listener per word.
+/// system's own primitive, after spinning if [`set_spin`](Listener::set_spin) asks for it. A
+/// deadline already past makes no system call. A wait never allocates and never takes a lock. Use
+/// one listener per word.
 ///
 /// Nothing reports a dead peer: a wait on a killed peer's notifier ends at its deadline, and
 /// [`wait`](Listener::wait), which has none, ends only when another notifier of the word notifies
