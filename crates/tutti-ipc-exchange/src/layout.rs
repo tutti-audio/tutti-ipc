@@ -1,22 +1,23 @@
 use tutti_ipc_shm::Format;
 
-/// Bytes of header: eight cache lines (the epoch, the two heads, the two "gone" words, the two
-/// notification words and the mark that a child's requester has opened).
+/// Bytes of header: eight cache lines. Each direction's head shares its line with its notification
+/// word, which the same side writes just after and the other side reads with it; the epoch, the two
+/// "gone" words and the mark that a child's requester has opened have lines of their own.
 pub(crate) const HEADER: usize = 512;
 pub(crate) const EPOCH: usize = 0;
 pub(crate) const REQUEST_HEAD: usize = 64;
 pub(crate) const REPLY_HEAD: usize = 128;
 pub(crate) const REQUESTER_GONE: usize = 192;
 pub(crate) const RESPONDER_GONE: usize = 256;
-pub(crate) const REQUEST_NOTIFY: usize = 320;
-pub(crate) const REPLY_NOTIFY: usize = 384;
+pub(crate) const REQUEST_NOTIFY: usize = REQUEST_HEAD + 8;
+pub(crate) const REPLY_NOTIFY: usize = REPLY_HEAD + 8;
 pub(crate) const REQUESTER_OPENED: usize = 448;
 
 /// The magic of an exchange whose child answers, and of one whose child asks: the child's end of
 /// the one is refused by the other.
 pub(crate) const PARENT_ASKS: [u8; 8] = *b"tuttixch";
 pub(crate) const CHILD_ASKS: [u8; 8] = *b"tuttixcr";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Why a [`Layout`] is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -236,6 +237,26 @@ mod tests {
                 assert_eq!(layout.reply_payload(slot) % 8, 0);
             }
         }
+    }
+
+    #[test]
+    fn a_head_shares_its_cache_line_with_its_notification_word_alone() {
+        let line = |offset: usize| offset / 64;
+        assert_eq!(line(REQUEST_NOTIFY), line(REQUEST_HEAD));
+        assert_eq!(line(REPLY_NOTIFY), line(REPLY_HEAD));
+        let mut lines = [
+            EPOCH,
+            REQUEST_HEAD,
+            REPLY_HEAD,
+            REQUESTER_GONE,
+            RESPONDER_GONE,
+            REQUESTER_OPENED,
+        ]
+        .map(line);
+        lines.sort_unstable();
+        assert!(lines.windows(2).all(|pair| pair[0] < pair[1]), "{lines:?}");
+        // The heads are 8 bytes and the words after them 4.
+        const { assert!(REQUEST_NOTIFY >= REQUEST_HEAD + 8 && REPLY_NOTIFY >= REPLY_HEAD + 8) };
     }
 
     #[test]
