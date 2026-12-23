@@ -11,11 +11,11 @@ use std::ptr;
 use std::sync::atomic::AtomicU32;
 use std::time::Duration;
 
-use tutti_ipc_shm::{Handle, Share};
-use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+use tutti_ipc_shm::{Handle, Share, take_inherited};
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentProcess,
-    INFINITE, SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
+    SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
 };
 
 use crate::protocol::Park;
@@ -67,13 +67,8 @@ impl Os {
     }
 
     pub(crate) fn open(handle: Option<Handle>) -> io::Result<Os> {
-        let raw = handle
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
-            .get();
-        let source = usize::try_from(raw)
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?
-            as HANDLE;
-        duplicate(source).map(Os::new)
+        let handle = handle.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        take_inherited(handle).map(Os::new)
     }
 
     pub(crate) fn open_owned(handle: Option<OwnedHandle>) -> io::Result<Os> {
@@ -87,35 +82,14 @@ impl Os {
     }
 
     /// A duplicate of the event for the child: [`Share::handle`] duplicates it again into the
-    /// child's process, so nothing is inherited.
+    /// child's process, where [`Os::open`] takes it.
     pub(crate) fn share(&self) -> io::Result<Option<Share>> {
-        Ok(Some(Share::from_handle(self.event.try_clone()?)))
+        Ok(Some(Share::from_handle_to_take(self.event.try_clone()?)))
     }
 
     pub(crate) fn try_clone(&self) -> io::Result<Os> {
         self.event.try_clone().map(Os::new)
     }
-}
-
-fn duplicate(source: HANDLE) -> io::Result<OwnedHandle> {
-    let mut copy: HANDLE = ptr::null_mut();
-    // SAFETY: duplicates `source` within this process; an invalid handle fails with an error.
-    let duplicated = unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            source,
-            GetCurrentProcess(),
-            &mut copy,
-            0,
-            0,
-            DUPLICATE_SAME_ACCESS,
-        )
-    };
-    if duplicated == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `copy` is a handle `DuplicateHandle` just made, owned by nobody else.
-    Ok(unsafe { OwnedHandle::from_raw_handle(copy.cast()) })
 }
 
 impl Park for Os {

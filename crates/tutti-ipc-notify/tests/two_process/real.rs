@@ -99,6 +99,11 @@ fn open_here() -> Ends {
     let region = Region::open(parts[0].parse().unwrap(), &FORMAT).unwrap();
     let listens = Listener::open(region.atomic_u32(WORD_A).unwrap(), end(parts[1])).unwrap();
     let notifies = Notifier::open(region.atomic_u32(WORD_B).unwrap(), end(parts[2])).unwrap();
+    // Windows: opening takes the handle, so its number names nothing to open a second time.
+    if cfg!(windows) {
+        assert!(Listener::open(region.atomic_u32(WORD_A).unwrap(), end(parts[1])).is_err());
+        assert!(Notifier::open(region.atomic_u32(WORD_B).unwrap(), end(parts[2])).is_err());
+    }
     Ends {
         region,
         listens,

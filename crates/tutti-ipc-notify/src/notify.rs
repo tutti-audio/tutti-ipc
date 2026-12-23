@@ -79,9 +79,13 @@ impl Notifier {
     /// [`Handle`] its [`share`](Notifier::share) gave (`None` where it gave none). The word keeps the state the
     /// parent left.
     ///
+    /// The handle is taken: it is the notifier's from here on and is closed with it, so it opens
+    /// once. Open it before this process starts a child of its own.
+    ///
     /// # Errors
     ///
-    /// [`OpenError::Io`] on Windows when `handle` is `None` or does not name an event.
+    /// [`OpenError::Io`] on Windows when `handle` is `None`, was not given to this process or was
+    /// taken already.
     pub fn open(word: SharedU32, handle: Option<Handle>) -> Result<Notifier, OpenError> {
         Ok(Notifier {
             word,
@@ -127,8 +131,8 @@ impl Notifier {
 
     /// Returns what the child needs besides the word, to finish with [`Share::handle`] after the
     /// spawn and send the number to the child for [`Notifier::open`]: `None` on Linux and macOS,
-    /// where the word is everything; on Windows the event, duplicated into the child's process so
-    /// that nothing is inherited.
+    /// where the word is everything; on Windows the event, duplicated into the child's process,
+    /// where it is inheritable until it is opened.
     ///
     /// # Errors
     ///
@@ -207,9 +211,13 @@ impl Listener {
     /// [`Handle`] its [`share`](Listener::share) gave (`None` where it gave none). The word keeps the state the
     /// parent left.
     ///
+    /// The handle is taken: it is the listener's from here on and is closed with it, so it opens
+    /// once. Open it before this process starts a child of its own.
+    ///
     /// # Errors
     ///
-    /// [`OpenError::Io`] on Windows when `handle` is `None` or does not name an event.
+    /// [`OpenError::Io`] on Windows when `handle` is `None`, was not given to this process or was
+    /// taken already.
     pub fn open(word: SharedU32, handle: Option<Handle>) -> Result<Listener, OpenError> {
         Ok(Listener {
             word,
