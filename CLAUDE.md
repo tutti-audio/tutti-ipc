@@ -31,7 +31,8 @@ empty there (`#![cfg(not(loom))]`, or a wrapper around `two_process/real.rs`).
 
 ## Scope and layering
 
-Four crates, general purpose: they know nothing about plugins or audio. Dependencies point strictly down:
+Five crates, general purpose: they know nothing about plugins, and only `tutti-ipc-workgroup` knows about audio.
+Dependencies point strictly down:
 
 1. `tutti-ipc-shm`: an anonymous region a parent creates and a child opens (from an inherited handle,
    or an owned one it was sent), a checked header, access only through atomics and by-value copies. A
@@ -42,6 +43,8 @@ Four crates, general purpose: they know nothing about plugins or audio. Dependen
 4. `tutti-ipc-channel`: ordered, blocking messages both ways over a socket pair or a named pipe for each direction, with
    handles from parent to child. Depends on `tutti-ipc-shm` alone, for `Handle`, `OwnedHandle` and the Windows `Share`; its test sends
    an exchange over it (`tutti-ipc-exchange`, a dev-dependency).
+5. `tutti-ipc-workgroup`: the macOS workgroup of an audio device, passed from a parent to a child by name, and joined by
+   the threads of either. Empty on every other system. Depends on no other crate here.
 
 Supported: Linux, macOS 15 and later (no `dlsym`, no fallback), Windows. The crates are native only, so
 std's `Instant` is the clock (`#![allow(clippy::disallowed_types)]` at the crate root, with the reason).
@@ -56,6 +59,8 @@ notification.
 - `tutti-ipc-exchange` is `#![forbid(unsafe_code)]`.
 - `tutti-ipc-shm`, `tutti-ipc-notify` and `tutti-ipc-channel` are `#![deny(unsafe_code)]` and allow it only in `src/sys/*`
   (the OS calls) and, for the shm crate, `src/region.rs` (atomic cell views of the mapping).
+- `tutti-ipc-workgroup` is `#![deny(unsafe_code)]` and allows it only in `src/sys.rs` (the OS calls) and in
+  `Workgroup::from_raw`, an `unsafe fn` that takes the app's own workgroup object.
 - Every `unsafe` block states its contract in a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks`).
 - A byte another process may write is read and written through atomics, never a plain copy and never a
   `&[u8]`.
