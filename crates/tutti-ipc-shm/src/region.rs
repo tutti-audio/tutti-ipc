@@ -60,6 +60,11 @@ struct Inner {
 /// which a racing write can tear but never makes undefined. A protocol over the cells (a sequence
 /// number checked before and after a copy, say) says which copies to trust.
 ///
+/// [`create`](Region::create) and the `open` methods fault in every page of the mapping before
+/// they return, so a later first access to a part of the region takes no page fault. This makes
+/// the whole region resident in memory at once. The pages are not locked: a system short of memory
+/// may still page them out.
+///
 /// Offsets count from the start of the payload; the header is not addressable. The payload is
 /// 64-byte aligned and zeroed at creation. A clone shares the mapping, which lasts until the
 /// last clone and the last cell taken from it are dropped.

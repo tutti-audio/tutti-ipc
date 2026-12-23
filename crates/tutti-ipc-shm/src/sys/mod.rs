@@ -1,6 +1,9 @@
 //! The OS layer: the memory object, its mapping and its inheritance. Every `unsafe` of the
 //! crate that is not an atomic cell view lives in this module.
 
+#[cfg(any(target_os = "macos", windows))]
+mod touch;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

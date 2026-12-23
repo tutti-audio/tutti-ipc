@@ -38,7 +38,15 @@ impl From<rustix::io::Errno> for ObjectError {
     }
 }
 
-/// A shared mapping of the whole object, unmapped on drop.
+/// Linux maps every page as part of the `mmap`. A memory object's page is mapped writable even
+/// when it is faulted in for reading, so a later write does not fault either.
+#[cfg(target_os = "linux")]
+const MAP_FLAGS: MapFlags = MapFlags::SHARED.union(MapFlags::POPULATE);
+/// macOS has no such flag: the pages are touched after the `mmap`.
+#[cfg(target_os = "macos")]
+const MAP_FLAGS: MapFlags = MapFlags::SHARED;
+
+/// A shared mapping of the whole object, every page faulted in, unmapped on drop.
 #[derive(Debug)]
 pub(crate) struct Mapping {
     ptr: *mut u8,
@@ -62,15 +70,18 @@ impl Mapping {
                 ptr::null_mut(),
                 len,
                 ProtFlags::READ | ProtFlags::WRITE,
-                MapFlags::SHARED,
+                MAP_FLAGS,
                 fd,
                 0,
             )
         }?;
-        Ok(Mapping {
+        let mapping = Mapping {
             ptr: ptr.cast(),
             len,
-        })
+        };
+        #[cfg(target_os = "macos")]
+        super::touch::fault_in(mapping.ptr, mapping.len);
+        Ok(mapping)
     }
 
     pub(crate) fn as_ptr(&self) -> *mut u8 {

@@ -37,7 +37,7 @@ impl From<io::Error> for ObjectError {
     }
 }
 
-/// A view of the whole section, unmapped on drop.
+/// A view of the whole section, every page faulted in, unmapped on drop.
 #[derive(Debug)]
 pub(crate) struct Mapping {
     ptr: *mut u8,
@@ -79,6 +79,7 @@ impl Mapping {
             unsafe { UnmapViewOfFile(view) };
             return Err(error);
         }
+        super::touch::fault_in(ptr, info.RegionSize);
         Ok(Mapping {
             ptr,
             len: info.RegionSize,
