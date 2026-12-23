@@ -48,15 +48,16 @@ jobs:
     runs-on: ubuntu-latest
     # A model that stops terminating fails here.
     timeout-minutes: 30
+    strategy:
+      matrix:
+        crate: [tutti-ipc-notify, tutti-ipc-exchange]
     env:
       RUSTFLAGS: --cfg loom
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
-      - run: cargo clippy --locked -p tutti-ipc-notify -p tutti-ipc-exchange --lib --tests -- -D warnings
-      - run: |
-          LOOM_MAX_PREEMPTIONS=3 cargo test --locked -p tutti-ipc-notify --release --lib
-          LOOM_MAX_PREEMPTIONS=3 cargo test --locked -p tutti-ipc-exchange --release --lib
+      - run: cargo clippy --locked -p ${{ matrix.crate }} --lib --tests -- -D warnings
+      - run: LOOM_MAX_PREEMPTIONS=3 cargo test --locked -p ${{ matrix.crate }} --release --lib
 
   # Licences, advisories, bans and sources of the dependency tree, from deny.toml.
   deny:

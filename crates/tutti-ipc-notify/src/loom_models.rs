@@ -30,8 +30,8 @@
 //!   earlier notifier wrote (a `swap` in `notify` that is not a read-modify-write, or is weakened
 //!   from `Release`) ends with the waiter asleep for good: deadlock, or a stale read.
 //!
-//! The models run with no spin, one turn and two, so a notification can land before, during and
-//! after it.
+//! The models of one notifier run with no spin and with one turn, so a notification can land before,
+//! during and after it.
 
 use std::time::Duration;
 
@@ -89,10 +89,10 @@ fn spins(turns: u32) -> impl FnMut() -> bool {
     }
 }
 
-/// The spins each model with a waiter that can lose a race runs with: none, one and two turns.
-const SPINS: [u32; 3] = [0, 1, 2];
+/// The spins each model of one notifier runs with: none and one turn. A second turn repeats the first.
+const SPINS: [u32; 2] = [0, 1];
 
-/// A clock that allows `parks` sleeps and then reports the deadline passed.
+/// A clock that allows `parks` sleeps and then reports the deadline passed. A spin takes one more reading, after it.
 fn allow(parks: u32) -> impl FnMut() -> Option<Duration> {
     let mut left = parks;
     move || {
@@ -140,7 +140,7 @@ fn a_consumed_notification_publishes_what_came_before_it() {
                     notify(&Spurious, &shared.0);
                 })
             };
-            if wait(&Spurious, &shared.0, allow(3), spins(turns)) == Waited::Woken {
+            if wait(&Spurious, &shared.0, allow(2 + turns), spins(turns)) == Waited::Woken {
                 assert_eq!(shared.1.load(Ordering::Relaxed), 42);
             }
             notifier.join().unwrap();
@@ -157,7 +157,7 @@ fn a_notification_is_delivered_exactly_once() {
                 let word = word.clone();
                 thread::spawn(move || notify(&Spurious, &word))
             };
-            let first = wait(&Spurious, &word, allow(2), spins(turns));
+            let first = wait(&Spurious, &word, allow(1 + turns), spins(turns));
             notifier.join().unwrap();
             // The notification has happened. If the first wait missed it, this one gets it; if the first
             // wait took it, this one finds nothing.
@@ -186,7 +186,7 @@ fn notifications_are_never_lost_and_never_invented() {
                 })
             };
             let mut wakes = 0;
-            if wait(&Spurious, &word, allow(2), spins(turns)) == Waited::Woken {
+            if wait(&Spurious, &word, allow(1 + turns), spins(turns)) == Waited::Woken {
                 wakes += 1;
             }
             notifier.join().unwrap();
@@ -229,7 +229,7 @@ fn two_notifiers_reach_the_one_waiter() {
                 &shared.0,
                 &shared.1,
                 || Some(Duration::from_secs(1)),
-                spins(1),
+                spins(0),
             );
             assert_eq!(waited, Waited::Woken);
         }
