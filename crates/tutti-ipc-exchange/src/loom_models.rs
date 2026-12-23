@@ -59,6 +59,12 @@
 //!   notified and publishes what came before the notification, as the real one does, so a lost
 //!   wake is a deadlock: `disconnect` without its `notify`, or with the `notify` before the flag
 //!   is raised.
+//! - `a_disconnect_ends_a_responders_wait_that_is_just_beginning`: the same for the responder, with
+//!   no deadline: its `disconnect` without the `notify`, or with the `notify` before the flag.
+//! - `a_dropped_requester_ends_a_wait_after_its_last_request_is_taken` and
+//!   `a_dropped_responder_ends_a_wait_with_no_deadline`: a drop without its `notify` (the wait with
+//!   no deadline never ends), or `poll` reading the "gone" word after the head and the slot (the
+//!   request, or the reply, made just before the drop is lost to "gone").
 //! - `a_reply_seen_by_the_disconnecting_thread_is_not_lost`: `Release` weakened to `Relaxed` in
 //!   `disconnect`'s `fetch_max`, or `Acquire` to `Relaxed` in the flag's load (the flag seen before
 //!   the reply made ahead of it: `Disconnected` for a request that was answered).
@@ -169,7 +175,7 @@ impl Notify for ModelChannel {
 }
 
 impl Listen for ModelChannel {
-    fn wait(&self, _deadline: Instant) -> Wake {
+    fn wait(&self, _deadline: Option<Instant>) -> Wake {
         if self.0.notified.swap(0, Ordering::Relaxed) == 1 {
             return Wake::Notified;
         }
@@ -200,8 +206,8 @@ fn ends() -> (ModelRequester, ModelResponder) {
 }
 
 /// The model's deadline: the model channel ignores it.
-fn later() -> Instant {
-    Instant::now() + Duration::from_secs(1)
+fn later() -> Option<Instant> {
+    Some(Instant::now() + Duration::from_secs(1))
 }
 
 #[test]
@@ -336,7 +342,7 @@ impl Notify for Level {
 }
 
 impl Listen for Level {
-    fn wait(&self, _deadline: Instant) -> Wake {
+    fn wait(&self, _deadline: Option<Instant>) -> Wake {
         let mut notified = self.0.0.lock().unwrap();
         while !*notified {
             notified = self.0.1.wait(notified).unwrap();
@@ -355,12 +361,77 @@ fn a_disconnect_ends_a_wait_that_is_just_beginning() {
         let handle = requester.disconnect_handle(reply);
         let thread = thread::spawn(move || handle.disconnect());
         let mut out = [0; 16];
-        // Nothing answers and the channel never times out: only the disconnect ends this.
-        let far = Instant::now() + Duration::from_secs(3600);
+        // Nothing answers and there is no deadline: only the disconnect ends this.
         assert_eq!(
-            requester.recv_deadline(seq, far, &mut out),
+            requester.recv_deadline(seq, None, &mut out),
             Err(Miss::Disconnected)
         );
+        thread.join().unwrap();
+    });
+}
+
+#[test]
+fn a_disconnect_ends_a_responders_wait_that_is_just_beginning() {
+    loom::model(|| {
+        let (mem, request, reply) = (Shared::new(), Level::new(), Level::new());
+        let mut responder = Responder::new(mem, request.clone(), reply, SHAPE);
+        let handle = responder.disconnect_handle(request);
+        let thread = thread::spawn(move || handle.disconnect());
+        let mut out = [0; 16];
+        // Nothing asks and there is no deadline: only the disconnect ends this.
+        assert_eq!(
+            responder.recv_deadline(None, &mut out),
+            Err(Idle::Disconnected)
+        );
+        thread.join().unwrap();
+    });
+}
+
+#[test]
+fn a_dropped_requester_ends_a_wait_after_its_last_request_is_taken() {
+    loom::model(|| {
+        let (mem, request, reply) = (Shared::new(), Level::new(), Level::new());
+        let mut requester = Requester::new(mem.clone(), request.clone(), reply.clone(), SHAPE);
+        let mut responder = Responder::new(mem, request, reply, SHAPE);
+        let thread = thread::spawn(move || {
+            requester.send(&[1; 16]).unwrap();
+        });
+        let mut buf = [0; 16];
+        let taken = responder
+            .recv_deadline(None, &mut buf)
+            .expect("the request sent before the drop");
+        assert_eq!((taken.len, buf), (16, [1; 16]));
+        assert_eq!(
+            responder.recv_deadline(None, &mut buf),
+            Err(Idle::Disconnected)
+        );
+        thread.join().unwrap();
+    });
+}
+
+#[test]
+fn a_dropped_responder_ends_a_wait_with_no_deadline() {
+    loom::model(|| {
+        let (mem, request, reply) = (Shared::new(), Level::new(), Level::new());
+        let mut requester = Requester::new(mem.clone(), request.clone(), reply.clone(), SHAPE);
+        let mut responder = Responder::new(mem, request, reply, SHAPE);
+        let seq = requester.send(&[1; 16]).unwrap();
+        let thread = thread::spawn(move || {
+            let mut buf = [0; 16];
+            let taken = responder.try_recv(&mut buf).unwrap();
+            // Dropped as the closure ends.
+            responder.reply(taken.seq, &[11; 16]).unwrap();
+        });
+        let mut out = [0; 16];
+        // The reply made before the drop is the answer, never "gone".
+        assert_eq!(requester.recv_deadline(seq, None, &mut out), Ok(16));
+        assert_eq!(out, [11; 16]);
+        if let Ok(next) = requester.send(&[2; 16]) {
+            assert_eq!(
+                requester.recv_deadline(next, None, &mut out),
+                Err(Miss::Disconnected)
+            );
+        }
         thread.join().unwrap();
     });
 }

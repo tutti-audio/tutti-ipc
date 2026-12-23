@@ -1,9 +1,10 @@
 # tutti-ipc-exchange
 
-A request and reply between two processes against a deadline, over `tutti-ipc-shm` and
-`tutti-ipc-notify`: a ring of slots, wrapping sequence numbers, replies validated after the copy,
+A request and reply between two processes, against a deadline or waiting as long as it takes, over
+`tutti-ipc-shm` and `tutti-ipc-notify`. The parent makes the exchange and either it or its child may
+be the one that asks: a ring of slots, wrapping sequence numbers, replies validated after the copy,
 late replies counted, a responder that moved on answered at once, a restart epoch, a handle that
-ends the waits on a dead responder, and opening from owned handles. `forbid(unsafe_code)`.
+ends the waits on a dead peer, and opening from owned handles. `forbid(unsafe_code)`.
 
 See the [crate docs](https://docs.rs/tutti-ipc-exchange). Part of [tutti-ipc](../..).
 

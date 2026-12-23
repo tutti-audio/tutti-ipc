@@ -13,8 +13,8 @@ audio callback talking to another process.
 | Crate | What it is |
 |---|---|
 | [`tutti-ipc-shm`](crates/tutti-ipc-shm) | `Region`: an anonymous region the parent creates and hands to a child by descriptor inheritance (Unix) or duplication into the child (Windows) (sealed `memfd`, an unlinked POSIX shm object, an unnamed pagefile section), a checked header, access through atomics and by-value copies. |
-| [`tutti-ipc-notify`](crates/tutti-ipc-notify) | `Notifier` and `Listener`: `notify` and `wait_timeout`/`wait_deadline` on a word of a region (futex, `os_sync_wait_on_address`, an event). A flag, not a queue, like `tutti-rt-notify`: two notifications before a wait are one wake. No allocation, no lock. |
-| [`tutti-ipc-exchange`](crates/tutti-ipc-exchange) | `Requester` and `Responder`: `send`, `try_recv`, `recv_timeout`, `recv_deadline` over a ring of slots with wrapping sequence numbers, late replies counted, a responder that moved on answered at once, and a restart epoch. |
+| [`tutti-ipc-notify`](crates/tutti-ipc-notify) | `Notifier` and `Listener`: `notify` and `wait`/`wait_timeout`/`wait_deadline` on a word of a region (futex, `os_sync_wait_on_address`, an event). A flag, not a queue, like `tutti-rt-notify`: two notifications before a wait are one wake. No allocation, no lock. |
+| [`tutti-ipc-exchange`](crates/tutti-ipc-exchange) | `Requester` and `Responder`: `send`, `try_recv`, `recv`, `recv_timeout`, `recv_deadline`, either process asking, over a ring of slots with wrapping sequence numbers, late replies counted, a responder that moved on answered at once, and a restart epoch. |
 | [`tutti-ipc-channel`](crates/tutti-ipc-channel) | `channel` and `open`: ordered messages both ways between a parent and its child, blocking `send` and `recv`, a longest message set by the receiver, handles from parent to child (two socket pairs with `SCM_RIGHTS`; two named pipes with `DuplicateHandle`). |
 
 ```rust
@@ -42,6 +42,11 @@ A child that is already running is sent `requester.try_clone_to_owned()?` in a m
 (`SCM_RIGHTS` on Unix, `DuplicateHandle` on Windows) and calls `Responder::open_owned`, which leaves
 nothing open once the responder is dropped. The thread that sees a child exit ends the requester's
 waits with `requester.disconnect_handle()`.
+
+For a child that asks and a parent that answers, the parent makes `Responder::create` and shares it
+the same way, and the child opens `Requester::open` (or `open_owned`). `recv` waits with no
+deadline; a `disconnect_handle()` on either end stops it when the thread that sees the other process
+exit calls it.
 
 ## Licence
 

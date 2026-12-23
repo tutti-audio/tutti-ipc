@@ -51,8 +51,8 @@ pub(crate) trait Notify {
 
 /// The waiting end of a notification channel the protocol uses.
 pub(crate) trait Listen {
-    /// Waits for a notification until `deadline`.
-    fn wait(&self, deadline: std::time::Instant) -> Wake;
+    /// Waits for a notification until `deadline`, or for as long as it takes if there is none.
+    fn wait(&self, deadline: Option<std::time::Instant>) -> Wake;
 }
 
 /// How a [`Listen::wait`] ended.

@@ -20,9 +20,9 @@
 //!   out is remembered, and when the head later passes it the reply (or its absence) is counted.
 //! - **Epoch:** a restart bumps the epoch and resets the numbers. Stamps carry the epoch, so an old
 //!   responder's reply to a number the new epoch has reused is not mistaken for the new one's.
-//! - **Disconnect:** another thread of the requester's process may declare the responder gone
-//!   ([`Disconnect`]): it raises a flag, then notifies the requester's own listener, so a wait
-//!   already under way looks again. The flag names the requester's generation (one more per
+//! - **Disconnect:** another thread of an end's process may declare its peer gone
+//!   ([`Disconnect`]): it raises a flag, then notifies the end's own listener, so a wait already
+//!   under way looks again. The flag names the end's generation (for a requester, one more per
 //!   restart), so it says nothing of a responder that came after.
 //!
 //! Every loop is bounded by the ring's depth, fixed when the exchange is built.
@@ -57,12 +57,13 @@ pub(crate) enum Idle {
     Disconnected,
 }
 
-/// Ends one generation of a requester's waits: see [`Requester::disconnect_handle`].
+/// Ends one generation of an end's waits: see [`Requester::disconnect_handle`] and
+/// [`Responder::disconnect_handle`].
 #[derive(Clone, Debug)]
 pub(crate) struct Disconnect<W: Notify> {
     disconnected: Arc<AtomicU64>,
     generation: u64,
-    /// Notifies the requester's reply listener.
+    /// Notifies the end's own listener.
     wake: W,
 }
 
@@ -227,12 +228,12 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
         result
     }
 
-    /// The reply to `seq`, waiting for it until `deadline`. A request that times out is
-    /// remembered, so its reply is counted if it comes.
+    /// The reply to `seq`, waiting for it until `deadline`, or with none for as long as it takes.
+    /// A request that times out is remembered, so its reply is counted if it comes.
     pub(crate) fn recv_deadline(
         &mut self,
         seq: Seq,
-        deadline: Instant,
+        deadline: Option<Instant>,
         buf: &mut [u8],
     ) -> Result<usize, Miss> {
         self.reap_late(seq);
@@ -242,7 +243,12 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
         result
     }
 
-    fn wait_for(&mut self, seq: Seq, deadline: Instant, buf: &mut [u8]) -> Result<usize, Miss> {
+    fn wait_for(
+        &mut self,
+        seq: Seq,
+        deadline: Option<Instant>,
+        buf: &mut [u8],
+    ) -> Result<usize, Miss> {
         loop {
             match self.poll(seq, buf) {
                 Err(Miss::NotYet) => {}
@@ -250,7 +256,9 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
             }
             // The clock is read after every look, so a peer that keeps notifying cannot hold the
             // wait past the deadline; a deadline already past never reaches the listener.
-            if Instant::now() >= deadline || self.reply_listen.wait(deadline) == Wake::TimedOut {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                || self.reply_listen.wait(deadline) == Wake::TimedOut
+            {
                 break;
             }
         }
@@ -365,6 +373,8 @@ pub(crate) struct Responder<M: Mem, N: Notify, L: Listen> {
     /// The newest request taken in this epoch; 0 before the first, as numbers start at 1.
     last_taken: u32,
     counts: ResponderCounts,
+    /// Raised to 1 by a [`Disconnect`]. A responder has one generation.
+    disconnected: Arc<AtomicU64>,
 }
 
 impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
@@ -378,7 +388,25 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
             epoch,
             last_taken: 0,
             counts: ResponderCounts::default(),
+            disconnected: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// The disconnect of the requester, which `wake` makes the request listener look at.
+    pub(crate) fn disconnect_handle<W: Notify>(&self, wake: W) -> Disconnect<W> {
+        Disconnect {
+            disconnected: self.disconnected.clone(),
+            generation: 1,
+            wake,
+        }
+    }
+
+    fn disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn mem(&self) -> &M {
+        &self.mem
     }
 
     pub(crate) fn counts(&self) -> ResponderCounts {
@@ -389,9 +417,10 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
         self.poll(buf)
     }
 
+    /// The next request, waiting for it until `deadline`, or with none for as long as it takes.
     pub(crate) fn recv_deadline(
         &mut self,
-        deadline: Instant,
+        deadline: Option<Instant>,
         buf: &mut [u8],
     ) -> Result<Received, Idle> {
         loop {
@@ -399,7 +428,9 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
                 Err(Idle::NotYet) => {}
                 done => return done,
             }
-            if Instant::now() >= deadline || self.request_listen.wait(deadline) == Wake::TimedOut {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                || self.request_listen.wait(deadline) == Wake::TimedOut
+            {
                 break;
             }
         }
@@ -407,6 +438,11 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
     }
 
     fn poll(&mut self, buf: &mut [u8]) -> Result<Received, Idle> {
+        // A disconnect stops this end at once: a request still waiting is not taken, so a
+        // requester that goes on sending cannot put the stop off.
+        if self.disconnected() {
+            return Err(Idle::Disconnected);
+        }
         // Gone first, then the head: a requester that sent and dropped is seen sent.
         let gone_now =
             self.mem.cell(Cell::RequesterGone).load(Ordering::Acquire) == gone(self.epoch);
@@ -483,7 +519,9 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
         if self.superseded() {
             return Err(ReplyError::Superseded);
         }
-        if self.mem.cell(Cell::RequesterGone).load(Ordering::Acquire) == gone(self.epoch) {
+        if self.mem.cell(Cell::RequesterGone).load(Ordering::Acquire) == gone(self.epoch)
+            || self.disconnected()
+        {
             return Err(ReplyError::Disconnected);
         }
         let slot = slot_of(seq.0, self.shape.depth);
@@ -609,7 +647,7 @@ mod tests {
     }
 
     impl Listen for Silent {
-        fn wait(&self, _deadline: Instant) -> Wake {
+        fn wait(&self, _deadline: Option<Instant>) -> Wake {
             Wake::TimedOut
         }
     }
@@ -673,7 +711,7 @@ mod tests {
             let slow = requester.send(&[i]).unwrap();
             for _ in 0..3 {
                 assert_eq!(
-                    requester.recv_deadline(slow, now(), &mut buf),
+                    requester.recv_deadline(slow, Some(now()), &mut buf),
                     Err(Miss::NotYet)
                 );
             }
@@ -715,11 +753,35 @@ mod tests {
         let far = now() + Duration::from_secs(3600);
         for _ in 0..2 {
             assert_eq!(
-                requester.recv_deadline(seq, far, &mut buf),
+                requester.recv_deadline(seq, Some(far), &mut buf),
                 Err(Miss::Disconnected)
             );
             assert_eq!(requester.try_recv(seq, &mut buf), Err(Miss::Disconnected));
             assert_eq!(requester.send(&[2]), Err(SendError::Disconnected));
+        }
+    }
+
+    #[test]
+    fn a_disconnected_responder_takes_and_answers_nothing_more() {
+        let (mut requester, mut responder) = ends();
+        let mut buf = [0; 16];
+        requester.send(&[1]).unwrap();
+        let taken = responder.try_recv(&mut buf).unwrap();
+        requester.send(&[2]).unwrap();
+        let wake = Counted::default();
+        let handle = responder.disconnect_handle(wake.clone());
+        handle.disconnect();
+        assert_eq!(wake.0.load(Ordering::Relaxed), 1, "the waiter is notified");
+        for _ in 0..2 {
+            assert_eq!(responder.try_recv(&mut buf), Err(Idle::Disconnected));
+            assert_eq!(
+                responder.recv_deadline(None, &mut buf),
+                Err(Idle::Disconnected)
+            );
+            assert_eq!(
+                responder.reply(taken.seq, &[9]),
+                Err(ReplyError::Disconnected)
+            );
         }
     }
 
@@ -760,12 +822,12 @@ mod tests {
         let seq = requester.send(b"abc").unwrap();
         let mut buf = [0; 16];
         assert_eq!(
-            requester.recv_deadline(seq, now(), &mut buf),
+            requester.recv_deadline(seq, Some(now()), &mut buf),
             Err(Miss::NotYet)
         );
         let request = responder.try_recv(&mut buf).unwrap();
         responder.reply(request.seq, b"xyz").unwrap();
-        assert_eq!(requester.recv_deadline(seq, now(), &mut buf), Ok(3));
+        assert_eq!(requester.recv_deadline(seq, Some(now()), &mut buf), Ok(3));
         assert_eq!(&buf[..3], b"xyz");
     }
 
@@ -785,14 +847,14 @@ mod tests {
             // The deadline is far, but a request the responder moved past is answered now.
             let far = now() + Duration::from_secs(3600);
             assert_eq!(
-                requester.recv_deadline(first, far, &mut buf),
+                requester.recv_deadline(first, Some(far), &mut buf),
                 Err(Miss::Skipped)
             );
             assert_eq!(
-                requester.recv_deadline(second, far, &mut buf),
+                requester.recv_deadline(second, Some(far), &mut buf),
                 Err(Miss::Skipped)
             );
-            assert_eq!(requester.recv_deadline(third, far, &mut buf), Ok(1));
+            assert_eq!(requester.recv_deadline(third, Some(far), &mut buf), Ok(1));
             assert_eq!(buf[0], 33);
         }
     }
@@ -804,7 +866,7 @@ mod tests {
             let slow = requester.send(&[1]).unwrap();
             let mut buf = [0; 16];
             assert_eq!(
-                requester.recv_deadline(slow, now(), &mut buf),
+                requester.recv_deadline(slow, Some(now()), &mut buf),
                 Err(Miss::NotYet)
             );
             // It arrives after the wait gave up.
@@ -814,7 +876,7 @@ mod tests {
             let taken = responder.try_recv(&mut buf).unwrap();
             responder.reply(taken.seq, &[222]).unwrap();
             buf = [0; 16];
-            assert_eq!(requester.recv_deadline(next, now(), &mut buf), Ok(1));
+            assert_eq!(requester.recv_deadline(next, Some(now()), &mut buf), Ok(1));
             assert_eq!(buf[0], 222, "the reply of the request asked for");
             assert_eq!(requester.counts().late, 1);
             assert_eq!(requester.counts().skipped, 0);
@@ -828,7 +890,7 @@ mod tests {
             let seq = requester.send(&[1]).unwrap();
             let mut buf = [0; 16];
             assert_eq!(
-                requester.recv_deadline(seq, now(), &mut buf),
+                requester.recv_deadline(seq, Some(now()), &mut buf),
                 Err(Miss::NotYet)
             );
             let taken = responder.try_recv(&mut buf).unwrap();
@@ -847,7 +909,7 @@ mod tests {
             let first = requester.send(&[1]).unwrap();
             let mut buf = [0; 16];
             assert_eq!(
-                requester.recv_deadline(first, now(), &mut buf),
+                requester.recv_deadline(first, Some(now()), &mut buf),
                 Err(Miss::NotYet)
             );
             let second = requester.send(&[2]).unwrap();
@@ -1112,7 +1174,7 @@ mod tests {
     struct Chatty(Arc<std::sync::atomic::AtomicUsize>);
 
     impl Listen for Chatty {
-        fn wait(&self, _deadline: Instant) -> Wake {
+        fn wait(&self, _deadline: Option<Instant>) -> Wake {
             assert!(self.0.fetch_add(1, Ordering::Relaxed) < 1000, "never ends");
             Wake::Notified
         }
@@ -1138,12 +1200,12 @@ mod tests {
         let past = Instant::now();
         let mut buf = [0; 16];
         assert_eq!(
-            requester.recv_deadline(seq, past, &mut buf),
+            requester.recv_deadline(seq, Some(past), &mut buf),
             Err(Miss::NotYet)
         );
         let _ = responder.try_recv(&mut buf).unwrap();
         assert_eq!(
-            responder.recv_deadline(past, &mut buf),
+            responder.recv_deadline(Some(past), &mut buf),
             Err(Idle::NotYet),
             "nothing newer"
         );
@@ -1192,9 +1254,9 @@ mod tests {
                     // None of these may panic or loop: every result is one of the named ones.
                     let _ = requester.send(&[round as u8; 7]);
                     let _ = requester.try_recv(seq, &mut buf);
-                    let _ = requester.recv_deadline(seq, now(), &mut buf);
+                    let _ = requester.recv_deadline(seq, Some(now()), &mut buf);
                     let _ = responder.try_recv(&mut buf);
-                    let _ = responder.recv_deadline(now(), &mut buf);
+                    let _ = responder.recv_deadline(Some(now()), &mut buf);
                     let _ = responder.reply(seq, &[step; 9]);
                     if step == 3 {
                         requester.restart();

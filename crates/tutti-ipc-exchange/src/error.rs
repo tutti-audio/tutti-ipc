@@ -17,6 +17,21 @@ pub enum SendError {
     Disconnected,
 }
 
+/// Why [`Requester::recv`](crate::Requester::recv) returned no reply.
+///
+/// [`std::sync::mpsc::RecvError`] with one more case, [`Skipped`](RecvReplyError::Skipped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RecvReplyError {
+    /// The responder moved past this request without replying to it, or the ring went round and
+    /// overwrote the reply: it will never come.
+    #[error("the responder moved on: the reply will not come")]
+    Skipped,
+    /// The responder was dropped or [disconnected](crate::DisconnectHandle).
+    #[error("the responder is gone")]
+    Disconnected,
+}
+
 /// Why [`Responder::reply`](crate::Responder::reply) refused a reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -33,7 +48,7 @@ pub enum ReplyError {
     /// longer wanted.
     #[error("the requester restarted the exchange: this responder was superseded")]
     Superseded,
-    /// The requester was dropped.
+    /// The requester was dropped or [disconnected](crate::DisconnectHandle).
     #[error("the requester is gone")]
     Disconnected,
     /// This request already has its reply in this epoch; a second reply is refused, so a reader
@@ -113,6 +128,10 @@ pub enum OpenError {
     /// The region is too small for the layout.
     #[error("the region is too small for the layout")]
     Range(#[from] RangeError),
+    /// A requester has opened this exchange before. A second one would number its requests from
+    /// the start again and could take the first one's replies for its own: make another exchange.
+    #[error("this exchange already has had its requester")]
+    Opened,
     /// The list of owned handles is not the length an exchange's is (one, or three with the
     /// Windows events).
     #[error("an exchange is not {found} handles")]
@@ -132,10 +151,11 @@ pub enum ShareError {
     /// A notification end could not be shared.
     #[error("sharing the exchange's notification end failed")]
     Notify(#[from] tutti_ipc_notify::ShareError),
-    /// The requester came from [`channel`](crate::channel), whose responder is in this process:
-    /// there is no end to give a child. Make the exchange with
-    /// [`Requester::create`](crate::Requester::create).
-    #[error("this exchange's responder is in this process, so it cannot be shared")]
+    /// This end has no other end to give a child: it came from [`channel`](crate::channel), whose
+    /// other end is in this process, or a child opened it. Make the exchange with
+    /// [`Requester::create`](crate::Requester::create) or
+    /// [`Responder::create`](crate::Responder::create).
+    #[error("this end has no other end to give a child")]
     NotShareable,
 }
 

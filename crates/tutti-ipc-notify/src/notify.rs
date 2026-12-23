@@ -299,6 +299,11 @@ mod tests {
         };
         let region = Region::create(64, &format).unwrap();
         let (notifier, listener) = channel(region.atomic_u32(0).unwrap()).unwrap();
+        // A hang guard: a wait that never ends fails the run.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(600));
+            std::process::exit(2);
+        });
         notifier.notify();
         listener.wait();
         assert!(

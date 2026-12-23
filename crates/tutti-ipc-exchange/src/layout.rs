@@ -1,7 +1,7 @@
 use tutti_ipc_shm::Format;
 
-/// Bytes of header: seven cache lines (the epoch, the two heads, the two "gone" words and the two
-/// notification words), then one spare.
+/// Bytes of header: eight cache lines (the epoch, the two heads, the two "gone" words, the two
+/// notification words and the mark that a child's requester has opened).
 pub(crate) const HEADER: usize = 512;
 pub(crate) const EPOCH: usize = 0;
 pub(crate) const REQUEST_HEAD: usize = 64;
@@ -10,8 +10,12 @@ pub(crate) const REQUESTER_GONE: usize = 192;
 pub(crate) const RESPONDER_GONE: usize = 256;
 pub(crate) const REQUEST_NOTIFY: usize = 320;
 pub(crate) const REPLY_NOTIFY: usize = 384;
+pub(crate) const REQUESTER_OPENED: usize = 448;
 
-const MAGIC: [u8; 8] = *b"tuttixch";
+/// The magic of an exchange whose child answers, and of one whose child asks: the child's end of
+/// the one is refused by the other.
+pub(crate) const PARENT_ASKS: [u8; 8] = *b"tuttixch";
+pub(crate) const CHILD_ASKS: [u8; 8] = *b"tuttixcr";
 const VERSION: u32 = 1;
 
 /// Why a [`Layout`] is refused.
@@ -124,10 +128,11 @@ impl Layout {
         }
     }
 
-    /// The header both ends check: this crate's magic and version, and the layout's fingerprint.
-    pub(crate) fn format(&self) -> Format {
+    /// The header both ends check: which side asks ([`PARENT_ASKS`] or [`CHILD_ASKS`]), this
+    /// crate's version, and the layout's fingerprint.
+    pub(crate) fn format(&self, magic: [u8; 8]) -> Format {
         Format {
-            magic: MAGIC,
+            magic,
             version: VERSION,
             layout: ((self.request_len as u64) << 40)
                 | ((self.reply_len as u64) << 16)
@@ -235,9 +240,13 @@ mod tests {
 
     #[test]
     fn the_fingerprint_tells_layouts_apart() {
-        let a = Layout::new(16, 32, 8).unwrap().format();
-        assert_ne!(a.layout, Layout::new(32, 16, 8).unwrap().format().layout);
-        assert_ne!(a.layout, Layout::new(16, 32, 16).unwrap().format().layout);
-        assert_ne!(a.layout, Layout::new(17, 32, 8).unwrap().format().layout);
+        let fingerprint = |request, reply, depth| {
+            let layout = Layout::new(request, reply, depth).unwrap();
+            layout.format(PARENT_ASKS).layout
+        };
+        let a = fingerprint(16, 32, 8);
+        assert_ne!(a, fingerprint(32, 16, 8));
+        assert_ne!(a, fingerprint(16, 32, 16));
+        assert_ne!(a, fingerprint(17, 32, 8));
     }
 }

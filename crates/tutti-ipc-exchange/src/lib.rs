@@ -1,19 +1,37 @@
-//! A request and reply between two processes against a deadline.
+//! A request and reply between two processes, against a deadline or waiting as long as it takes.
 //!
 //! A [`Requester`] [`send`](Requester::send)s a request and a [`Responder`] answers it with
 //! [`reply`](Responder::reply); the requester asks for the reply by its [`Seq`] with
-//! [`try_recv`](Requester::try_recv), [`recv_timeout`](Requester::recv_timeout) or
-//! [`recv_deadline`](Requester::recv_deadline), as it would from an `mpsc` channel. The two ends
-//! share a [`tutti_ipc_shm::Region`] holding a ring of slots and two [`tutti_ipc_notify`] channels
-//! that wake whichever side is waiting. Payloads are bytes: the caller serialises.
+//! [`try_recv`](Requester::try_recv), [`recv`](Requester::recv),
+//! [`recv_timeout`](Requester::recv_timeout) or [`recv_deadline`](Requester::recv_deadline), as it
+//! would from an `mpsc` channel. The two ends share a [`tutti_ipc_shm::Region`] holding a ring of
+//! slots and two [`tutti_ipc_notify`] channels that wake whichever side is waiting. Payloads are
+//! bytes: the caller serialises.
 //!
-//! What the crate guarantees:
+//! # Who asks
 //!
-//! - **Deadlines.** Every wait ends at the deadline the caller gives, whatever the other process
-//!   does, including when it is killed. A deadline of "now" is the non-blocking form: there are no
-//!   modes.
-//! - **A death seen elsewhere ends the wait.** A killed responder says nothing itself; the thread
-//!   that sees it exit ends the requester's waits at once with a [`DisconnectHandle`].
+//! The parent makes the exchange and gives the other end to its child. Either may be the one that
+//! asks, which the parent chooses by the end it makes:
+//!
+//! | | the parent makes | the child opens |
+//! |---|---|---|
+//! | the parent asks | [`Requester::create`] | [`Responder::open`], [`Responder::open_owned`] |
+//! | the child asks | [`Responder::create`] | [`Requester::open`], [`Requester::open_owned`] |
+//!
+//! Everything below holds in both. Two things differ. A [`restart`](Requester::restart), for the
+//! replacement of a child that answers, has no counterpart for a child that asks: an exchange has
+//! one requester in its life, so its replacement gets an exchange of its own. And an exchange is
+//! opened only by the side it was made for: the other's `open` is refused.
+//!
+//! # Guarantees
+//!
+//! - **Deadlines.** Every wait with one ends at it, whatever the other process does, including when
+//!   it is killed. A deadline of "now" is the non-blocking form: there are no modes.
+//! - **A death seen elsewhere ends the wait.** A killed process says nothing itself; the thread
+//!   that sees it exit ends the other end's waits at once with a [`DisconnectHandle`]. It is how a
+//!   wait with no deadline ([`Requester::recv`], [`Responder::recv`]) ends when the peer dies; a
+//!   dropped end (which includes a panic that unwinds past it) ends it by itself. The same handle
+//!   stops an end for any other reason.
 //! - **Whole replies to the asked request.** The reply copied out is checked after the copy: a
 //!   slot overwritten while it was read is thrown away and counted, and a reply to any other
 //!   request, or of an earlier epoch, is never returned.
@@ -37,10 +55,10 @@
 //! that sends, receives, replies, restarts or disconnects allocates or takes a lock. The crate has
 //! no `unsafe` code.
 //!
-//! The responder's end reaches a child process in one of two ways: inherited, through
-//! [`Requester::share_with`] before the spawn and [`Responder::open`]; or, for a child already
-//! running, as owned handles from [`Requester::try_clone_to_owned`], sent in a message and opened
-//! with [`Responder::open_owned`], which leaves nothing open once the responder is dropped.
+//! An end reaches a child process in one of two ways: inherited, through `share_with` before the
+//! spawn and `open`; or, for a child already running, as owned handles from `try_clone_to_owned`,
+//! sent in a message and opened with `open_owned`, which leaves nothing open once the end is
+//! dropped.
 //!
 //! In one process (as `mpsc::channel`):
 //!
@@ -60,6 +78,48 @@
 //! let n = requester.recv_timeout(seq, Duration::from_secs(30), &mut reply)?;
 //! assert_eq!(&reply[..n], b"HELLO");
 //! # responder.join().unwrap();
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! A child that asks its parent, and waits as long as it takes:
+//!
+//! ```no_run
+//! use std::io::{BufRead, Write};
+//! use std::process::{Command, Stdio};
+//! use tutti_ipc_exchange::{Handles, Layout, Requester, Responder};
+//!
+//! # let layout = Layout::new(16, 4096, 2)?;
+//! // The parent:
+//! let mut responder = Responder::create(layout)?;
+//! let mut command = Command::new("my-child");
+//! command.stdin(Stdio::piped());
+//! let share = responder.share_with(&mut command)?;
+//! let mut child = command.spawn()?;
+//! let handles = share.handles(&child)?;
+//! writeln!(child.stdin.as_mut().unwrap(), "{handles}")?;
+//! let stop = responder.disconnect_handle();
+//! std::thread::spawn(move || {
+//!     let _ = child.wait();
+//!     stop.disconnect(); // the child is gone: the loop below ends
+//! });
+//! let mut request = [0; 16];
+//! while let Ok(received) = responder.recv(&mut request) {
+//!     let _ = responder.reply(received.seq, &request[..received.len]);
+//! }
+//!
+//! // The child:
+//! let mut line = String::new();
+//! std::io::stdin().read_line(&mut line)?;
+//! let mut requester = Requester::open(line.trim().parse::<Handles>()?, layout)?;
+//! let gone = requester.disconnect_handle();
+//! std::thread::spawn(move || {
+//!     // The parent writes nothing more: its end of the pipe closes when it dies.
+//!     let _ = std::io::stdin().lock().read_line(&mut String::new());
+//!     gone.disconnect();
+//! });
+//! let seq = requester.send(b"samples")?;
+//! let mut reply = [0; 4096];
+//! let n = requester.recv(seq, &mut reply)?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -86,8 +146,8 @@ mod sync;
 mod types;
 
 pub use error::{
-    CreateError, OpenError, ParseHandlesError, RecvReplyTimeoutError, ReplyError, SendError,
-    ShareError, TryRecvReplyError,
+    CreateError, OpenError, ParseHandlesError, RecvReplyError, RecvReplyTimeoutError, ReplyError,
+    SendError, ShareError, TryRecvReplyError,
 };
 #[cfg(not(loom))]
 pub use exchange::{DisconnectHandle, Handles, Requester, Responder, Share, channel};
