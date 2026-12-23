@@ -34,19 +34,22 @@ empty there (`#![cfg(not(loom))]`, or a wrapper around `two_process/real.rs`).
 Four crates, general purpose: they know nothing about plugins or audio. Dependencies point strictly down:
 
 1. `tutti-ipc-shm`: an anonymous region a parent creates and a child opens (from an inherited handle,
-   or an owned one it was sent), a checked header, access only through atomics and by-value copies.
-2. `tutti-ipc-notify`: `Notifier::notify` and `Listener::wait_*` with a deadline on one word of a region (futex, `os_sync`,
-   event). A level, not a count.
-3. `tutti-ipc-exchange`: a deadline request and reply over a region and two notification channels.
+   or an owned one it was sent), a checked header, access only through atomics and by-value copies. A
+   mapped region keeps no descriptor or handle open.
+2. `tutti-ipc-notify`: `Notifier::notify` and `Listener::wait*`, with or without a deadline, on one word of a region
+   (futex, `os_sync`, event). A level, not a count.
+3. `tutti-ipc-exchange`: request and reply over a region and two notification channels, either process asking.
 4. `tutti-ipc-channel`: ordered, blocking messages both ways over a socket pair or a named pipe for each direction, with
    handles from parent to child. Depends on `tutti-ipc-shm` alone, for `Handle`, `OwnedHandle` and the Windows `Share`; its test sends
    an exchange over it (`tutti-ipc-exchange`, a dev-dependency).
 
 Supported: Linux, macOS 15 and later (no `dlsym`, no fallback), Windows. The crates are native only, so
 std's `Instant` is the clock (`#![allow(clippy::disallowed_types)]` at the crate root, with the reason).
-There are no modes: a deadline of "now" is the non-blocking form. `tutti-ipc-channel` is the
-exception: its `send` and `recv` block without a deadline, end when the peer is gone or on shutdown,
-and are not for an audio thread.
+There are no modes: a deadline of "now" is the non-blocking form. An audio thread waits only with a
+deadline (`recv_timeout`, `recv_deadline`, `wait_timeout`, `wait_deadline`). The forms without one are for
+other threads: the exchange's `recv` ends when the peer has closed its end or on a `DisconnectHandle`, and
+the channel's `send` and `recv` when the peer is gone or on shutdown; `Listener::wait` ends only on a
+notification.
 
 ## Unsafe
 
