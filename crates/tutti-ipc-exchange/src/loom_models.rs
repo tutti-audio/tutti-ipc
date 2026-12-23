@@ -285,7 +285,11 @@ fn an_old_responder_cannot_answer_a_new_request() {
         });
         requester.restart();
         let second = requester.send(&[2; 16]).unwrap();
-        assert_eq!(second, first, "the new epoch numbers from 1 again");
+        assert_eq!(
+            second.get(),
+            first.get(),
+            "the new epoch numbers from 1 again"
+        );
         let mut out = [0; 16];
         // No responder of the new epoch exists: nothing may answer.
         assert_eq!(
@@ -314,7 +318,7 @@ fn a_restart_between_the_check_and_the_write_never_tears_a_reply() {
         requester.restart();
         let mut new = Responder::new(mem, request, reply, SHAPE);
         let second = requester.send(&[2; 16]).unwrap();
-        assert_eq!(second, first);
+        assert_eq!(second.get(), first.get());
         let taken = new.try_recv(&mut buf).unwrap();
         // The claim may refuse this reply (the old responder holds the slot): that is a lost
         // reply, never a torn one.

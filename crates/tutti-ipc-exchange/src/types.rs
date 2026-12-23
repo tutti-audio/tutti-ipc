@@ -4,20 +4,26 @@ use std::fmt;
 ///
 /// Sequence numbers count up by one from 1 in each epoch and wrap at 2^32; they are compared in
 /// wrapping order, so a `Seq` is `Eq` and `Hash` but not `Ord`.
+///
+/// A `Seq` also remembers its epoch: after a [`restart`](crate::Requester::restart) it names no
+/// request of the new one, and it is not equal to the `Seq` that reuses its number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Seq(pub(crate) u32);
+pub struct Seq {
+    pub(crate) epoch: u32,
+    pub(crate) number: u32,
+}
 
 impl Seq {
     /// Returns the number.
     #[must_use]
     pub fn get(self) -> u32 {
-        self.0
+        self.number
     }
 }
 
 impl fmt::Display for Seq {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.number.fmt(f)
     }
 }
 

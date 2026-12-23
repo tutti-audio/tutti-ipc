@@ -493,9 +493,10 @@ impl Requester {
     /// Starts a new epoch, for a replacement of the responder: call it before the replacement
     /// opens the exchange, which it is given from the [`PeerHandles`] as the first one was.
     ///
-    /// Requests in flight are forgotten and sequence numbers start again from 1; the
-    /// [counts](Requester::counts) are kept. A [disconnect](DisconnectHandle) of the old responder
-    /// no longer applies, and its handles do nothing from here on. The old responder, if it is still running, finds its
+    /// Requests in flight are forgotten (asking for one by its [`Seq`] answers `Skipped`) and
+    /// sequence numbers start again from 1; the [counts](Requester::counts) are kept. A
+    /// [disconnect](DisconnectHandle) of the old responder no longer applies, and its handles do
+    /// nothing from here on. The old responder, if it is still running, finds its
     /// [`recv`](Responder::recv_deadline) end with
     /// [`Disconnected`](std::sync::mpsc::RecvTimeoutError::Disconnected) and its
     /// [`reply`](Responder::reply) refused as [`Superseded`](ReplyError::Superseded); a reply it
