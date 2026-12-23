@@ -6,11 +6,15 @@
 //! word from `NOTIFIED` to `IDLE` (consuming a notification) and between `IDLE` and `PARKED`. A notification is
 //! a level: notifying a `NOTIFIED` word leaves it `NOTIFIED`.
 //!
+//! The word is shared, so another process may store anything in it. A wait ends `Woken` only after
+//! it has read `NOTIFIED`, and it writes `PARKED` again before every sleep, so any other value is
+//! replaced and the next sleep is a sleep.
+//!
 //! The orderings: a notification is a `Release` swap and every consuming operation is an `Acquire`
 //! read-modify-write of the word, so what the notifier wrote before the notification is visible to the
 //! waiter after the wait returns `Woken`. The three states change only by read-modify-write on
 //! this one word, which is totally ordered, so a notification either lands before the waiter announces
-//! `PARKED` (the waiter's announcing compare-exchange fails and sees `NOTIFIED`) or after (the notification's
+//! `PARKED` (the announcing swap returns `NOTIFIED`) or after (the notification's
 //! swap returns `PARKED` and wakes the sleeper); the OS's "sleep only while the word is still
 //! `PARKED`" closes the gap between the announcement and the sleep. No `SeqCst` is needed.
 
@@ -93,34 +97,29 @@ pub(crate) fn wait<P: Park>(
             None => return Waited::TimedOut,
         }
     }
-    // The word is `IDLE` here (only this thread leaves `NOTIFIED`, and `take` found it not `NOTIFIED`),
-    // unless a notification has landed since: then the announcement fails and the notification is ours.
-    if word
-        .compare_exchange(IDLE, PARKED, Ordering::Acquire, Ordering::Acquire)
-        .is_err()
-    {
-        word.swap(IDLE, Ordering::Acquire);
-        return Waited::Woken;
-    }
     loop {
+        // Announce the sleep. A swap, so that whatever else the word holds is replaced; a
+        // notification it replaces is taken here.
+        if word.swap(PARKED, Ordering::Acquire) == NOTIFIED {
+            word.swap(IDLE, Ordering::Acquire);
+            return Waited::Woken;
+        }
         os.park(word, PARKED, left);
         if take(word) {
             return Waited::Woken;
         }
-        // Still `PARKED`: a spurious return, an interrupt, or a timeout.
+        // A spurious return, an interrupt, or a timeout.
         match remaining() {
             Some(next) => left = next,
             None => break,
         }
     }
-    // Out of time. Withdraw the announcement; a notification that landed first is not lost: the failed
-    // exchange saw `NOTIFIED`, which this swap consumes.
-    match word.compare_exchange(PARKED, IDLE, Ordering::Acquire, Ordering::Acquire) {
-        Ok(_) => Waited::TimedOut,
-        Err(_) => {
-            word.swap(IDLE, Ordering::Acquire);
-            Waited::Woken
-        }
+    // Out of time. Withdraw the announcement; a notification that landed first is not lost: the swap
+    // returns `NOTIFIED` and has consumed it.
+    if word.swap(IDLE, Ordering::Acquire) == NOTIFIED {
+        Waited::Woken
+    } else {
+        Waited::TimedOut
     }
 }
 
@@ -300,6 +299,64 @@ mod tests {
             Waited::Woken
         );
         assert_eq!(word.load(Ordering::Relaxed), IDLE);
+    }
+
+    /// A futex whose first sleep is cut short by a peer storing `stray` in the word: it sleeps only
+    /// while the word is what the caller expects, so a value left there is a sleep that never
+    /// happens.
+    struct Stray {
+        stray: u32,
+        parks: Cell<u32>,
+        slept: Cell<u32>,
+    }
+
+    impl Park for Stray {
+        fn park(&self, word: &AtomicU32, expected: u32, _timeout: Duration) {
+            if self.parks.replace(self.parks.get() + 1) == 0 {
+                word.store(self.stray, Ordering::Relaxed);
+            } else if word.load(Ordering::Relaxed) == expected {
+                self.slept.set(self.slept.get() + 1);
+            }
+        }
+
+        fn unpark(&self, _word: &AtomicU32) {}
+    }
+
+    #[test]
+    fn a_stray_value_neither_wakes_a_waiter_nor_stops_it_sleeping() {
+        for stray in [IDLE, 7] {
+            let os = Stray {
+                stray,
+                parks: Cell::new(0),
+                slept: Cell::new(0),
+            };
+            let word = AtomicU32::new(IDLE);
+            let mut left = 3;
+            let result = wait(
+                &os,
+                &word,
+                || {
+                    left -= 1;
+                    (left > 0).then_some(Duration::from_secs(1))
+                },
+                no_spin,
+            );
+            assert_eq!(result, Waited::TimedOut, "stray {stray}");
+            assert_eq!(
+                (os.parks.get(), os.slept.get()),
+                (2, 1),
+                "every sleep after the stray store is a sleep"
+            );
+        }
+    }
+
+    /// A listener opened over a word that a killed one left `PARKED` has no notification.
+    #[test]
+    fn a_word_left_parked_is_not_a_notification() {
+        let (os, word) = (Recorder::default(), AtomicU32::new(PARKED));
+        let mut left = [Some(Duration::from_secs(1)), None].into_iter();
+        let result = wait(&os, &word, || left.next().flatten(), no_spin);
+        assert_eq!(result, Waited::TimedOut);
     }
 
     /// A peer that stores any value into the word it shares: neither end panics or waits on it,

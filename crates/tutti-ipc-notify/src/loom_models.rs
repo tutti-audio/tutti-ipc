@@ -16,11 +16,11 @@
 //!   announcing `PARKED`.
 //! - `a_consumed_notification_publishes_what_came_before_it`: `Release` weakened to `Relaxed` in `notify`'s
 //!   swap; `Acquire` weakened to `Relaxed` in `take` (a notification found on the way in or after a
-//!   sleep), in the swap after a failed announcement, or in the swap after a failed withdrawal: the
+//!   sleep), in both swaps after an announcement that found `NOTIFIED`, or in the withdrawing swap: the
 //!   waiter returns `Woken` and reads the old payload. So does a spin that returns `Woken` on its
 //!   `Relaxed` load without `take`.
 //! - `a_notification_is_delivered_exactly_once`: a withdrawal that is a plain `store(IDLE)` instead of a
-//!   compare-exchange (a notification that landed first is swallowed: neither wait returns `Woken`), and a
+//!   swap that is looked at (a notification that landed first is swallowed: neither wait returns `Woken`), and a
 //!   `take` that does not clear the word (the notification wakes twice).
 //! - `notifications_are_never_lost_and_never_invented`: a `notify` that counts instead of setting a level
 //!   (more wakes than notifications); a wait that leaves `NOTIFIED` set after `Woken` (a later wait wakes for
