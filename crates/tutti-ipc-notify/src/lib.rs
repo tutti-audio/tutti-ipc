@@ -1,4 +1,5 @@
-//! A notification between two processes: one side notifies, the other waits with a deadline.
+//! A notification between two processes: one side notifies, the other waits, with or without a
+//! deadline.
 //!
 //! [`channel`] lays a [`Notifier`] and a [`Listener`] over one 32-bit word of a
 //! [`tutti_ipc_shm::Region`], as `mpsc::channel` makes a `Sender` and a `Receiver`; each end can be
@@ -10,7 +11,8 @@
 //!
 //! The name is `tutti-rt-notify`'s: a flag, not a queue. The difference is the waiting side: there
 //! it is an `async` future completed from a tick thread in one process; here it is a blocking
-//! [`Listener::wait_timeout`] or [`Listener::wait_deadline`] that may wait on another process.
+//! [`Listener::wait`], [`Listener::wait_timeout`] or [`Listener::wait_deadline`] that may wait on
+//! another process.
 //!
 //! The protocol on the word (`protocol.rs`) is the same on every system and is checked with the
 //! loom model checker (`cfg(loom)`); the system layer is a futex-shaped sleep and wake.

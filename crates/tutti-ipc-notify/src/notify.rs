@@ -142,15 +142,17 @@ impl Notifier {
     }
 }
 
-/// The end that waits: [`wait_timeout`](Listener::wait_timeout) and
-/// [`wait_deadline`](Listener::wait_deadline) block until the [`Notifier`] notifies or time runs
-/// out.
+/// The end that waits: [`wait`](Listener::wait) blocks until the [`Notifier`] notifies, and
+/// [`wait_timeout`](Listener::wait_timeout) and [`wait_deadline`](Listener::wait_deadline) until it
+/// does or time runs out.
 ///
 /// A wait takes the notification if there is one and returns at once; otherwise it sleeps in the
 /// system's own primitive. A deadline already past makes no system call. A wait never allocates and
 /// never takes a lock. Use one listener per word.
 ///
-/// Nothing reports a dead peer: a wait on a killed peer's notifier ends at its deadline.
+/// Nothing reports a dead peer: a wait on a killed peer's notifier ends at its deadline, and
+/// [`wait`](Listener::wait), which has none, ends only when another notifier of the word notifies
+/// (one from [`try_notifier`](Listener::try_notifier), for a thread that sees the peer die).
 ///
 /// What the system provides:
 ///
@@ -223,6 +225,19 @@ impl Listener {
         self.os.try_clone_to_owned()
     }
 
+    /// Returns a notifier of this listener's own word, for a thread of this process that must end
+    /// this listener's wait.
+    ///
+    /// # Errors
+    ///
+    /// The system's error on Windows when it cannot duplicate the event.
+    pub fn try_notifier(&self) -> io::Result<Notifier> {
+        Ok(Notifier {
+            word: self.word.clone(),
+            os: self.os.try_clone()?,
+        })
+    }
+
     /// As [`Notifier::share`], for the listener's end.
     ///
     /// # Errors
@@ -230,6 +245,14 @@ impl Listener {
     /// [`ShareError::Io`] on Windows when the system refuses to duplicate the event.
     pub fn share(&self) -> Result<Option<Share>, ShareError> {
         Ok(self.os.share()?)
+    }
+
+    /// Waits for a notification with no deadline, as
+    /// [`Condvar::wait`](std::sync::Condvar::wait) does, but never returns spuriously. A
+    /// notification consumed here is visible with everything the notifier wrote before it.
+    pub fn wait(&self) {
+        // The clock closure never reports the end, so this returns only by a notification.
+        let _ = protocol::wait(&self.os, &self.word, || Some(Duration::from_secs(1 << 20)));
     }
 
     /// Waits for a notification for at most `dur`, as
@@ -240,10 +263,10 @@ impl Listener {
     pub fn wait_timeout(&self, dur: Duration) -> WaitTimeoutResult {
         match Instant::now().checked_add(dur) {
             Some(deadline) => self.wait_deadline(deadline),
-            // A duration too long to be an instant: as long as the system allows, and the
-            // clock closure never reports the end, so the wait ends only by a notification.
+            // A duration too long to be an instant ends only by a notification.
             None => {
-                protocol::wait(&self.os, &self.word, || Some(Duration::from_secs(1 << 20))).into()
+                self.wait();
+                Waited::Woken.into()
             }
         }
     }
@@ -266,6 +289,27 @@ mod tests {
 
     use super::*;
 
+    /// A wait with no deadline takes a notification that is pending and one made while it waits.
+    #[test]
+    fn a_wait_with_no_deadline_ends_at_a_notification() {
+        let format = Format {
+            magic: *b"notifier",
+            version: 1,
+            layout: 0,
+        };
+        let region = Region::create(64, &format).unwrap();
+        let (notifier, listener) = channel(region.atomic_u32(0).unwrap()).unwrap();
+        notifier.notify();
+        listener.wait();
+        assert!(
+            listener.wait_timeout(Duration::ZERO).timed_out(),
+            "consumed"
+        );
+        let thread = std::thread::spawn(move || notifier.notify());
+        listener.wait();
+        thread.join().unwrap();
+    }
+
     /// A second notifier, and ends rebuilt from owned handles, all reach the one listener.
     #[test]
     fn clones_and_owned_ends_notify_the_same_listener() {
@@ -280,7 +324,8 @@ mod tests {
         let clone = notifier.try_clone().unwrap();
         let owned = Notifier::open_owned(word(), notifier.try_clone_to_owned().unwrap()).unwrap();
         let waiter = Listener::open_owned(word(), listener.try_clone_to_owned().unwrap()).unwrap();
-        for notifier in [clone, owned] {
+        let own = listener.try_notifier().unwrap();
+        for notifier in [clone, owned, own] {
             // On another thread and against a wait that may have begun: a real wake.
             let thread = std::thread::spawn(move || notifier.notify());
             assert!(!waiter.wait_timeout(Duration::from_secs(60)).timed_out());
