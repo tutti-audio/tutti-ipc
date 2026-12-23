@@ -55,10 +55,25 @@
 //! that sends, receives, replies, restarts or disconnects allocates or takes a lock. The crate has
 //! no `unsafe` code.
 //!
-//! An end reaches a child process in one of two ways: inherited, through `share_with` before the
-//! spawn and `open`; or, for a child already running, as owned handles from `try_clone_to_owned`,
-//! sent in a message and opened with `open_owned`, which leaves nothing open once the end is
-//! dropped.
+//! `create` returns this process's end and, apart from it, the [`PeerHandles`] the other end is
+//! built from. They reach a child process in one of two ways: inherited, through
+//! [`PeerHandles::share_with`] before the spawn and `open`; or, for a child already running, as
+//! owned handles (`Vec::<OwnedHandle>::from(peer)`), sent in a message and opened with
+//! `open_owned`.
+//!
+//! # What an exchange keeps open
+//!
+//! An end maps the region and closes the handle it mapped it from, so a process's exchanges cost
+//! it no file descriptors on Linux and macOS, however many there are:
+//!
+//! | | Linux | macOS | Windows |
+//! |---|---|---|---|
+//! | a [`Requester`] or [`Responder`] | nothing: it waits on a futex in the region | nothing: it waits on a word of the region (`os_sync`) | 4 `HANDLE`s: the event it waits on and a second handle to it for its [`DisconnectHandle`]s, the event it sets, and the timer of its waits (none before Windows 10 version 1803) |
+//! | a [`PeerHandles`], until dropped or converted | 1 descriptor, the region's | 1 descriptor | 3 `HANDLE`s: the section and two events |
+//! | a [`Share`], until finished or dropped | 1 descriptor | 1 descriptor | 3 `HANDLE`s |
+//!
+//! A [`DisconnectHandle`] keeps its end's second event handle open (Windows) until it is dropped,
+//! also after the end is.
 //!
 //! In one process (as `mpsc::channel`):
 //!
@@ -90,13 +105,14 @@
 //!
 //! # let layout = Layout::new(16, 4096, 2)?;
 //! // The parent:
-//! let mut responder = Responder::create(layout)?;
+//! let (mut responder, peer) = Responder::create(layout)?;
 //! let mut command = Command::new("my-child");
 //! command.stdin(Stdio::piped());
-//! let share = responder.share_with(&mut command)?;
+//! let share = peer.share_with(&mut command)?;
 //! let mut child = command.spawn()?;
 //! let handles = share.handles(&child)?;
 //! writeln!(child.stdin.as_mut().unwrap(), "{handles}")?;
+//! drop(peer); // the child has its own
 //! let stop = responder.disconnect_handle();
 //! std::thread::spawn(move || {
 //!     let _ = child.wait();
@@ -133,6 +149,8 @@
 mod core;
 mod error;
 #[cfg(not(loom))]
+mod events;
+#[cfg(not(loom))]
 mod exchange;
 mod layout;
 #[cfg(all(test, loom))]
@@ -150,6 +168,6 @@ pub use error::{
     SendError, ShareError, TryRecvReplyError,
 };
 #[cfg(not(loom))]
-pub use exchange::{DisconnectHandle, Handles, Requester, Responder, Share, channel};
+pub use exchange::{DisconnectHandle, Handles, PeerHandles, Requester, Responder, Share, channel};
 pub use layout::{Layout, LayoutError};
 pub use types::{Received, RequesterCounts, ResponderCounts, Seq};

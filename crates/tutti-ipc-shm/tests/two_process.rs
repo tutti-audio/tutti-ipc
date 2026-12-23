@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tutti_ipc_shm::{Format, Handle, OpenError, Region};
+use tutti_ipc_shm::{Format, Handle, OpenError, Region, RegionHandle};
 
 const FORMAT: Format = Format {
     magic: *b"twoproc!",
@@ -35,14 +35,14 @@ impl Drop for Kill {
 
 /// Spawns this binary as the child `name`, shares `region` with it and sends it the handle as the
 /// first line of its standard input.
-fn spawn_child(region: &Region, name: &str, extra: &[&str]) -> Kill {
+fn spawn_child(memory: &RegionHandle, name: &str, extra: &[&str]) -> Kill {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .arg("child")
         .arg(name)
         .args(extra)
         .stdin(Stdio::piped());
-    let share = region.share_with(&mut command).unwrap();
+    let share = memory.share_with(&mut command).unwrap();
     let mut child = Kill(command.spawn().unwrap());
     let handle = share.handle(&child.0).unwrap();
     writeln!(child.0.stdin.as_mut().unwrap(), "{handle}").unwrap();
@@ -120,16 +120,21 @@ fn child(args: &[String]) -> i32 {
 #[cfg(unix)]
 fn truncate_child(handle: Handle) -> i32 {
     use std::os::fd::BorrowedFd;
-    let _region = Region::open(handle, &FORMAT).unwrap();
     let raw = i32::try_from(handle.get()).unwrap();
     // SAFETY: the descriptor was inherited from the parent and stays open for this call; the
     // test only asks the OS to truncate it.
     let fd = unsafe { BorrowedFd::borrow_raw(raw) };
     let result = rustix::fs::ftruncate(fd, 1);
-    match (result, expected_truncate_error()) {
-        (Err(error), Some(expected)) => i32::from(error != expected),
-        _ => 1,
-    }
+    let refused = matches!(
+        (result, expected_truncate_error()),
+        (Err(error), Some(expected)) if error == expected
+    );
+    let _region = Region::open(handle, &FORMAT).unwrap();
+    // Opening takes the inherited descriptor: nothing else in this process opens one meanwhile.
+    // SAFETY: as above; a closed number only fails the call.
+    let closed = rustix::io::fcntl_getfd(unsafe { BorrowedFd::borrow_raw(raw) })
+        == Err(rustix::io::Errno::BADF);
+    i32::from(!refused || !closed)
 }
 
 #[cfg(target_os = "linux")]
@@ -153,8 +158,8 @@ fn truncate_child(_handle: Handle) -> i32 {
 // ---- the tests ----
 
 fn increments_from_two_processes_add_up() {
-    let region = Region::create(64, &FORMAT).unwrap();
-    let mut child = spawn_child(&region, "increment", &[]);
+    let (region, memory) = Region::create(64, &FORMAT).unwrap();
+    let mut child = spawn_child(&memory, "increment", &[]);
     let counter = region.atomic_u64(0).unwrap();
     for _ in 0..ROUNDS {
         counter.fetch_add(1, Ordering::Relaxed);
@@ -165,24 +170,24 @@ fn increments_from_two_processes_add_up() {
 
 fn a_mismatched_header_is_refused_by_the_child() {
     for kind in ["version", "layout", "magic"] {
-        let region = Region::create(64, &FORMAT).unwrap();
-        let mut child = spawn_child(&region, "open-expect", &[kind]);
+        let (_region, memory) = Region::create(64, &FORMAT).unwrap();
+        let mut child = spawn_child(&memory, "open-expect", &[kind]);
         assert!(child.0.wait().unwrap().success(), "child refused {kind}");
     }
 }
 
 fn the_child_keeps_the_region_when_the_parent_drops_its_copy() {
-    let region = Region::create(64, &FORMAT).unwrap();
+    let (region, memory) = Region::create(64, &FORMAT).unwrap();
     region.write(8, b"alive!!!").unwrap();
-    let mut child = spawn_child(&region, "after-parent-dropped", &[]);
-    drop(region);
+    let mut child = spawn_child(&memory, "after-parent-dropped", &[]);
+    drop((region, memory));
     writeln!(child.0.stdin.as_mut().unwrap()).unwrap();
     assert!(child.0.wait().unwrap().success());
 }
 
 fn a_peer_cannot_truncate_the_object() {
-    let region = Region::create(64, &FORMAT).unwrap();
-    let mut child = spawn_child(&region, "truncate", &[]);
+    let (region, memory) = Region::create(64, &FORMAT).unwrap();
+    let mut child = spawn_child(&memory, "truncate", &[]);
     assert!(
         child.0.wait().unwrap().success(),
         "the OS refused the truncate as documented"

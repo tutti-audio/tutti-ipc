@@ -137,10 +137,6 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
             || self.disconnected.load(Ordering::Acquire) >= self.generation
     }
 
-    pub(crate) fn mem(&self) -> &M {
-        &self.mem
-    }
-
     pub(crate) fn counts(&self) -> RequesterCounts {
         self.counts
     }
@@ -403,10 +399,6 @@ impl<M: Mem, N: Notify, L: Listen> Responder<M, N, L> {
 
     fn disconnected(&self) -> bool {
         self.disconnected.load(Ordering::Acquire) != 0
-    }
-
-    pub(crate) fn mem(&self) -> &M {
-        &self.mem
     }
 
     pub(crate) fn counts(&self) -> ResponderCounts {
@@ -1238,7 +1230,7 @@ mod tests {
                 for step in 0..6 {
                     // The peer rewrites some of the words (heads, stamps, lengths, epoch, gone words,
                     // payload) with anything; some rounds keep valid-looking stamps.
-                    let mem = requester.mem().clone();
+                    let mem = requester.mem.clone();
                     for word in mem.0.0.iter().chain(mem.0.1.iter()) {
                         match rng.next() % 5 {
                             0 => word.store(rng.next(), Ordering::Relaxed),

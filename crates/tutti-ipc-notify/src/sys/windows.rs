@@ -24,12 +24,19 @@ use crate::protocol::Park;
 pub(crate) struct Os {
     /// The event the notifier sets while the waiter is parked.
     event: OwnedHandle,
-    /// Ends a wait on time; `None` where the system has no high-resolution timer.
+    /// Ends a wait on time; `None` in an end that does not wait, and where the system has no
+    /// high-resolution timer.
     timer: Option<OwnedHandle>,
 }
 
 impl Os {
+    /// An end that only sets the event: a timer is for waiting, which [`Os::waiting`] adds.
     fn new(event: OwnedHandle) -> Os {
+        Os { event, timer: None }
+    }
+
+    /// The same end, ready to wait, with a timer to end its waits on time.
+    pub(crate) fn waiting(mut self) -> Os {
         // SAFETY: no security attributes and no name: the timer is private to this process;
         // auto-reset, not set.
         let timer = unsafe {
@@ -41,9 +48,9 @@ impl Os {
             )
         };
         // SAFETY: when not null, `timer` is a handle just created and owned by nobody else.
-        let timer =
+        self.timer =
             (!timer.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(timer.cast()) });
-        Os { event, timer }
+        self
     }
 
     pub(crate) fn create() -> io::Result<Os> {

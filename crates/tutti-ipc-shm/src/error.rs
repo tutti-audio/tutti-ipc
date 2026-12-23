@@ -58,7 +58,7 @@ pub enum OpenError {
     NotSealed,
 }
 
-/// Why [`Region::share_with`](crate::Region::share_with) failed.
+/// Why [`RegionHandle::share_with`](crate::RegionHandle::share_with) failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ShareError {

@@ -1,13 +1,14 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle};
 use std::process::{Child, Command};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use windows_sys::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, SetHandleInformation,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MapViewOfFile,
@@ -19,10 +20,6 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 /// another process by `DuplicateHandle` or `SCM_RIGHTS`, and what
 /// [`Region::open_owned`](crate::Region::open_owned) takes.
 pub type OwnedHandle = std::os::windows::io::OwnedHandle;
-
-/// The owned handle of the pagefile-backed section; a clone keeps it open.
-#[derive(Clone, Debug)]
-pub(crate) struct Object(pub(crate) Arc<OwnedHandle>);
 
 /// Why an inherited handle is not a usable section.
 #[derive(Debug)]
@@ -55,8 +52,8 @@ unsafe impl Sync for Mapping {}
 
 impl Mapping {
     /// Maps all of `object` and reads the size the system gave the view.
-    fn new(object: &OwnedHandle) -> io::Result<Mapping> {
-        // SAFETY: `object` is an open handle owned by the caller; a view of offset 0 and length 0
+    fn new(object: BorrowedHandle<'_>) -> io::Result<Mapping> {
+        // SAFETY: `object` is a handle open for the length of the call; a view of offset 0 and length 0
         // maps the whole section, and the view is released in `drop`.
         let view = unsafe { MapViewOfFile(object.as_raw_handle(), FILE_MAP_ALL_ACCESS, 0, 0, 0) };
         if view.Value.is_null() {
@@ -112,7 +109,7 @@ impl Drop for Mapping {
 }
 
 /// Creates an unnamed pagefile-backed section of `size` bytes and maps it.
-pub(crate) fn create_object(size: usize) -> io::Result<(Object, Mapping)> {
+pub(crate) fn create_object(size: usize) -> io::Result<(OwnedHandle, Mapping)> {
     let size = size as u64;
     // SAFETY: an invalid file handle asks for a pagefile-backed section; no security attributes
     // and no name, so the handle is not inheritable and nothing can open the section by name.
@@ -131,64 +128,99 @@ pub(crate) fn create_object(size: usize) -> io::Result<(Object, Mapping)> {
     }
     // SAFETY: `raw` is a handle just created and owned by nobody else.
     let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-    let mapping = Mapping::new(&handle)?;
-    Ok((Object(Arc::new(handle)), mapping))
+    let mapping = Mapping::new(handle.as_handle())?;
+    Ok((handle, mapping))
 }
 
-/// Takes a copy of the inherited handle `raw` and maps the whole section.
-pub(crate) fn open_object(raw: u64) -> Result<(Object, Mapping), ObjectError> {
-    let source = usize::try_from(raw).map_err(|_| ObjectError::BadHandle(raw))? as HANDLE;
-    let mut copy: HANDLE = ptr::null_mut();
-    // SAFETY: duplicates `source` within this process; an invalid number fails with an error.
-    let duplicated = unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            source,
-            GetCurrentProcess(),
-            &mut copy,
-            0,
-            0,
-            DUPLICATE_SAME_ACCESS,
-        )
-    };
-    if duplicated == 0 {
-        return Err(io::Error::last_os_error().into());
+/// A handle this process was given and has not taken: open and inheritable, which no handle std
+/// or this crate opens in its own process is. While it lives no other thread of this crate takes
+/// one, so two opens of one number cannot both close it.
+pub(crate) struct Inherited {
+    raw: HANDLE,
+    _taking: MutexGuard<'static, ()>,
+}
+
+impl Inherited {
+    pub(crate) fn new(raw: u64) -> Result<Inherited, ObjectError> {
+        static TAKING: Mutex<()> = Mutex::new(());
+        let refused = || ObjectError::BadHandle(raw);
+        let value = usize::try_from(raw).map_err(|_| refused())? as HANDLE;
+        let taking = TAKING.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut flags = 0;
+        // SAFETY: only reads the flags of `value` into a writable word; a number that names no
+        // open handle makes the call fail.
+        if unsafe { GetHandleInformation(value, &mut flags) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        if flags & HANDLE_FLAG_INHERIT == 0 {
+            return Err(refused());
+        }
+        Ok(Inherited {
+            raw: value,
+            _taking: taking,
+        })
     }
-    // SAFETY: `copy` is a handle `DuplicateHandle` just made, owned by nobody else.
-    let handle = unsafe { OwnedHandle::from_raw_handle(copy.cast()) };
-    map_object(handle)
+
+    pub(crate) fn borrow(&self) -> BorrowedHandle<'_> {
+        // SAFETY: `new` found the handle open, and nothing owns it until `take`; the borrow lasts
+        // no longer than `self`.
+        unsafe { BorrowedHandle::borrow_raw(self.raw.cast()) }
+    }
+
+    /// Takes the handle, which is this process's to close from here on and is not inherited by
+    /// what it spawns.
+    pub(crate) fn take(self) -> io::Result<OwnedHandle> {
+        // SAFETY: `raw` is open (checked in `new`, under the lock still held).
+        if unsafe { SetHandleInformation(self.raw, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the parent made this handle in this process for it to own, nothing here owns it
+        // yet, and it is no longer marked as untaken.
+        Ok(unsafe { OwnedHandle::from_raw_handle(self.raw.cast()) })
+    }
 }
 
-/// Maps the whole section `handle`, which is closed when the object is dropped.
-pub(crate) fn map_object(handle: OwnedHandle) -> Result<(Object, Mapping), ObjectError> {
-    let mapping = Mapping::new(&handle)?;
-    Ok((Object(Arc::new(handle)), mapping))
+/// As [`map_object`], for a handle the caller owns.
+pub(crate) fn map_owned(handle: &OwnedHandle) -> Result<Mapping, ObjectError> {
+    map_object(handle.as_handle())
 }
 
-/// A handle on its way to a child. Nothing is inherited: the handle stays private to this process
-/// until `handle` duplicates it into the spawned child.
+/// Maps the whole section `handle`. The view does not need the handle afterwards.
+pub(crate) fn map_object(handle: BorrowedHandle<'_>) -> Result<Mapping, ObjectError> {
+    Ok(Mapping::new(handle)?)
+}
+
+/// A handle on its way to a child. Nothing is inherited at the spawn: the handle stays private to
+/// this process until `handle` duplicates it into the spawned child.
 #[derive(Debug)]
-pub(crate) struct Share(Arc<OwnedHandle>);
+pub(crate) struct Share {
+    object: Arc<OwnedHandle>,
+    /// The child's copy is made inheritable: the mark [`Inherited`] looks for.
+    to_take: bool,
+}
 
 impl Share {
-    pub(crate) fn from_handle(handle: OwnedHandle) -> Share {
-        Share(Arc::new(handle))
+    pub(crate) fn new(handle: OwnedHandle, to_take: bool) -> Share {
+        Share {
+            object: Arc::new(handle),
+            to_take,
+        }
     }
 
     /// Duplicates the handle into `child`'s process and returns its value there.
     pub(crate) fn handle(self, child: &Child) -> io::Result<u64> {
         let mut copy: HANDLE = ptr::null_mut();
         // SAFETY: both process handles are open (this process, and `child`, which the caller
-        // holds); the source is open for as long as `self`; the copy is not inheritable and its
-        // value is valid only in the child.
+        // holds); the source is open for as long as `self`; the copy's value is valid only in the
+        // child.
         let duplicated = unsafe {
             DuplicateHandle(
                 GetCurrentProcess(),
-                self.0.as_raw_handle().cast(),
+                self.object.as_raw_handle().cast(),
                 child.as_raw_handle().cast(),
                 &mut copy,
                 0,
-                0,
+                i32::from(self.to_take),
                 DUPLICATE_SAME_ACCESS,
             )
         };
@@ -200,6 +232,6 @@ impl Share {
 }
 
 /// Nothing to arrange before the spawn: the section is not inherited.
-pub(crate) fn share_with(object: &Object, _command: &mut Command) -> io::Result<Share> {
-    Ok(Share(object.0.clone()))
+pub(crate) fn share_with(object: &OwnedHandle, _command: &mut Command) -> io::Result<Share> {
+    Ok(Share::new(object.try_clone()?, true))
 }

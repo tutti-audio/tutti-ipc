@@ -504,8 +504,8 @@ fn handles_arrive_with_their_message_and_none_stays_open() {
 
 fn an_exchange_sent_to_a_running_child_answers() {
     let (mut sender, mut receiver, mut peer) = spawn("exchange", MAX);
-    let mut requester = Requester::create(layout()).unwrap();
-    let handles = requester.try_clone_to_owned().unwrap();
+    let (mut requester, theirs) = Requester::create(layout()).unwrap();
+    let handles: Vec<_> = theirs.into();
     assert_eq!(handles.len(), if cfg!(windows) { 3 } else { 1 });
     sender.send_with_handles(b"exchange", &handles).unwrap();
     drop(handles);

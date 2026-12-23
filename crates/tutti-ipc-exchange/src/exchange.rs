@@ -4,13 +4,14 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use tutti_ipc_notify::{self as notify, Listener, Notifier};
-use tutti_ipc_shm::{Handle, OwnedHandle, Region, Share as RegionShare};
+use tutti_ipc_shm::{Handle, OwnedHandle, Region, RegionHandle, Share as RegionShare};
 
 use crate::core::{self, Idle, Miss};
 use crate::error::{
     CreateError, OpenError, ParseHandlesError, RecvReplyError, RecvReplyTimeoutError, ReplyError,
     SendError, ShareError, TryRecvReplyError,
 };
+use crate::events;
 use crate::layout::{
     CHILD_ASKS, Layout, PARENT_ASKS, REPLY_NOTIFY, REQUEST_NOTIFY, REQUESTER_OPENED,
 };
@@ -24,8 +25,9 @@ use crate::types::{Received, RequesterCounts, ResponderCounts, Seq};
 /// (`None`; the word in the region is all it needs). Displays as `region:listener:notifier`, `-`
 /// for none; [`FromStr`] reads it back, so it travels as a line of text.
 ///
-/// The handles are for [`Responder::open`] if the parent asks ([`Requester::share_with`] gave
-/// them), and for [`Requester::open`] if the child asks ([`Responder::share_with`] did).
+/// The handles are for [`Responder::open`] if the parent asks, and for [`Requester::open`] if the
+/// child asks; [`PeerHandles::share_with`] gave them either way. Opening takes them: each is this
+/// process's to close from then on, and the numbers open nothing a second time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Handles {
     region: Handle,
@@ -74,9 +76,94 @@ impl FromStr for Handles {
     }
 }
 
-/// An exchange on its way to a child process: made by [`Requester::share_with`] or
-/// [`Responder::share_with`] before the spawn, finished by [`handles`](Share::handles) after it.
-/// See [`tutti_ipc_shm::Share`] for what each system does with it.
+/// What the other process needs to build its end of an exchange, which [`Requester::create`] and
+/// [`Responder::create`] return beside this process's end: the region's handle and, on Windows,
+/// the events of the other end.
+///
+/// Give it to a child before the spawn with [`share_with`](PeerHandles::share_with), or to a child
+/// that is already running by sending it the owned handles: `Vec::<OwnedHandle>::from(peer)` gives
+/// these themselves, [`try_clone_to_owned`](PeerHandles::try_clone_to_owned) duplicates of them.
+/// Once it is dropped or converted this process keeps none of the other end's handles. Keep it only
+/// to give the exchange away again, as to the replacement of a responder after a
+/// [`restart`](Requester::restart).
+#[derive(Debug)]
+pub struct PeerHandles {
+    region: RegionHandle,
+    listener: Option<OwnedHandle>,
+    notifier: Option<OwnedHandle>,
+}
+
+impl PeerHandles {
+    /// Takes what the other process needs out of the creator's ends of the other end's channels,
+    /// which close here.
+    fn new(
+        region: RegionHandle,
+        listener: Listener,
+        notifier: Notifier,
+    ) -> Result<PeerHandles, CreateError> {
+        let failed = |error| CreateError::from(tutti_ipc_notify::CreateError::from(error));
+        Ok(PeerHandles {
+            region,
+            listener: listener.try_clone_to_owned().map_err(failed)?,
+            notifier: notifier.try_clone_to_owned().map_err(failed)?,
+        })
+    }
+
+    /// Arranges for the child that `command` spawns to receive the exchange, and returns the
+    /// [`Share`] to finish after the spawn: [`Share::handles`] gives the [`Handles`] to send the
+    /// child. The `Share` has duplicates of its own, so this may be dropped before the spawn.
+    ///
+    /// # Errors
+    ///
+    /// [`ShareError`] when the system refuses.
+    pub fn share_with(&self, command: &mut Command) -> Result<Share, ShareError> {
+        let event = |event: &Option<OwnedHandle>| match event {
+            Some(event) => events::share(event).map_err(tutti_ipc_notify::ShareError::from),
+            None => Ok(None),
+        };
+        Ok(Share {
+            region: self.region.share_with(command)?,
+            listener: event(&self.listener)?,
+            notifier: event(&self.notifier)?,
+        })
+    }
+
+    /// Returns duplicates of the handles, to send to a child that is already running, which builds
+    /// its end with [`Responder::open_owned`] or [`Requester::open_owned`] and a [`Layout`] of the
+    /// same three numbers as this process's.
+    ///
+    /// The first is the region. Windows has two more, the events of the two notification channels;
+    /// Linux and macOS have none. They go by `SCM_RIGHTS` on Unix, and on Windows by
+    /// `DuplicateHandle` into the child's process. Drop them once sent.
+    ///
+    /// # Errors
+    ///
+    /// [`ShareError`] when the system cannot duplicate a handle.
+    pub fn try_clone_to_owned(&self) -> Result<Vec<OwnedHandle>, ShareError> {
+        let region = self.region.try_clone_to_owned();
+        let mut handles = vec![region.map_err(tutti_ipc_shm::ShareError::from)?];
+        for event in [&self.listener, &self.notifier].into_iter().flatten() {
+            let copy = event.try_clone();
+            handles.push(copy.map_err(tutti_ipc_notify::ShareError::from)?);
+        }
+        Ok(handles)
+    }
+}
+
+/// The handles themselves, in the order of
+/// [`try_clone_to_owned`](PeerHandles::try_clone_to_owned); nothing is duplicated.
+impl From<PeerHandles> for Vec<OwnedHandle> {
+    fn from(peer: PeerHandles) -> Vec<OwnedHandle> {
+        std::iter::once(OwnedHandle::from(peer.region))
+            .chain(peer.listener)
+            .chain(peer.notifier)
+            .collect()
+    }
+}
+
+/// An exchange on its way to a child process: made by [`PeerHandles::share_with`] before the spawn,
+/// finished by [`handles`](Share::handles) after it. See [`tutti_ipc_shm::Share`] for what each
+/// system does with it.
 #[must_use = "a Share has no effect until `handles` is called after the spawn"]
 #[derive(Debug)]
 pub struct Share {
@@ -87,7 +174,8 @@ pub struct Share {
 
 impl Share {
     /// Gives the spawned `child` the exchange and returns the [`Handles`] to send it (as a line on
-    /// its standard input, say) for [`Responder::open`] or [`Requester::open`].
+    /// its standard input, say) for [`Responder::open`] or [`Requester::open`]. Nothing of the
+    /// `Share` is left here.
     ///
     /// # Errors
     ///
@@ -115,41 +203,10 @@ fn deadline_in(timeout: Duration) -> Instant {
         .unwrap_or(now)
 }
 
-/// The ends of the two notification channels that belong to the other end, in a child process:
-/// what it waits on and what it notifies. Held until this end is dropped, so their handles stay
-/// valid for the child to inherit.
-#[derive(Debug)]
-struct ChildEnds {
-    listener: Listener,
-    notifier: Notifier,
-}
-
-impl ChildEnds {
-    fn share_with(&self, region: &Region, command: &mut Command) -> Result<Share, ShareError> {
-        Ok(Share {
-            region: region.share_with(command)?,
-            listener: self.listener.share()?,
-            notifier: self.notifier.share()?,
-        })
-    }
-
-    /// The region, then the listener's and the notifier's events where the system has them.
-    fn try_clone_to_owned(&self, region: &Region) -> Result<Vec<OwnedHandle>, ShareError> {
-        let region = region.try_clone_to_owned();
-        let mut handles = vec![region.map_err(tutti_ipc_shm::ShareError::from)?];
-        for event in [
-            self.listener.try_clone_to_owned(),
-            self.notifier.try_clone_to_owned(),
-        ] {
-            handles.extend(event.map_err(tutti_ipc_notify::ShareError::from)?);
-        }
-        Ok(handles)
-    }
-}
-
 /// The exchange as its creator makes it: the region and both notification channels.
 struct Created {
     region: Region,
+    memory: RegionHandle,
     request_notifier: Notifier,
     request_listener: Listener,
     reply_notifier: Notifier,
@@ -158,12 +215,13 @@ struct Created {
 
 impl Created {
     fn new(layout: Layout, magic: [u8; 8]) -> Result<Created, CreateError> {
-        let region = Region::create(layout.region_len(), &layout.format(magic))?;
+        let (region, memory) = Region::create(layout.region_len(), &layout.format(magic))?;
         let (request_notifier, request_listener) =
             notify::channel(region.atomic_u32(REQUEST_NOTIFY)?)?;
         let (reply_notifier, reply_listener) = notify::channel(region.atomic_u32(REPLY_NOTIFY)?)?;
         Ok(Created {
             region,
+            memory,
             request_notifier,
             request_listener,
             reply_notifier,
@@ -189,8 +247,11 @@ impl Opened {
         notifies: usize,
     ) -> Result<Opened, OpenError> {
         let region = Region::open(handles.region, &layout.format(magic))?;
-        let listener = Listener::open(region.atomic_u32(waits_on)?, handles.listener)?;
-        let notifier = Notifier::open(region.atomic_u32(notifies)?, handles.notifier)?;
+        let event = |handle| events::take(handle).map_err(tutti_ipc_notify::OpenError::from);
+        let listener =
+            Listener::open_owned(region.atomic_u32(waits_on)?, event(handles.listener)?)?;
+        let notifier =
+            Notifier::open_owned(region.atomic_u32(notifies)?, event(handles.notifier)?)?;
         Ok(Opened {
             region,
             listener,
@@ -281,13 +342,11 @@ pub fn channel(layout: Layout) -> Result<(Requester, Responder), CreateError> {
         Requester {
             core: requester,
             wake: Arc::new(requester_wake.map_err(tutti_ipc_notify::CreateError::from)?),
-            child: None,
             opened_in_child: false,
         },
         Responder {
             core: responder,
             wake: Arc::new(responder_wake.map_err(tutti_ipc_notify::CreateError::from)?),
-            child: None,
         },
     ))
 }
@@ -337,25 +396,23 @@ pub struct Requester {
     core: core::Requester<RegionMem, Notifier, Listener>,
     /// Notifies `core`'s own reply listener.
     wake: Arc<Notifier>,
-    /// The ends a child's responder opens; `None` for an exchange made by [`channel`] and for a
-    /// requester a child opened.
-    child: Option<ChildEnds>,
     /// The exchange's creator, and so its responder, is the parent process.
     opened_in_child: bool,
 }
 
 impl Requester {
     /// Makes an exchange this process asks on and a child process will answer on: a region and two
-    /// notification channels. Share it with [`share_with`](Requester::share_with) before spawning
-    /// the child. (For a child that asks, see [`Responder::create`].)
+    /// notification channels. Returns this process's end and the [`PeerHandles`] the child's is
+    /// built from. (For a child that asks, see [`Responder::create`].)
     ///
     /// # Errors
     ///
     /// [`CreateError`] when the system refuses the shared memory or a notification channel.
-    pub fn create(layout: Layout) -> Result<Requester, CreateError> {
+    pub fn create(layout: Layout) -> Result<(Requester, PeerHandles), CreateError> {
         let ends = Created::new(layout, PARENT_ASKS)?;
         let wake = ends.reply_listener.try_notifier();
-        Ok(Requester {
+        let peer = PeerHandles::new(ends.memory, ends.request_listener, ends.reply_notifier)?;
+        let requester = Requester {
             wake: Arc::new(wake.map_err(tutti_ipc_notify::CreateError::from)?),
             core: core::Requester::new(
                 RegionMem::new(ends.region, layout)?,
@@ -363,17 +420,13 @@ impl Requester {
                 ends.reply_listener,
                 layout.shape(),
             ),
-            child: Some(ChildEnds {
-                listener: ends.request_listener,
-                notifier: ends.reply_notifier,
-            }),
             opened_in_child: false,
-        })
+        };
+        Ok((requester, peer))
     }
 
     /// Opens, in a child, the exchange its parent made with [`Responder::create`], from the
-    /// [`Handles`] the parent's [`Responder::share_with`] returned. `layout` must equal the
-    /// parent's.
+    /// [`Handles`] that [`PeerHandles::share_with`] gave. `layout` must equal the parent's.
     ///
     /// An exchange has one requester in its life: a child that replaces one that opened it needs
     /// an exchange of its own.
@@ -388,8 +441,8 @@ impl Requester {
     }
 
     /// As [`open`](Requester::open), for a child that was already running: from the owned handles
-    /// the parent's [`Responder::try_clone_to_owned`] returned, received in a message. They are the
-    /// requester's from here on, as [`Responder::open_owned`] takes its own.
+    /// of the parent's [`PeerHandles`], received in a message. They are the requester's from here
+    /// on, as [`Responder::open_owned`] takes its own.
     ///
     /// # Errors
     ///
@@ -414,43 +467,8 @@ impl Requester {
         Ok(Requester {
             core: core::Requester::new(mem, ends.notifier, ends.listener, layout.shape()),
             wake,
-            child: None,
             opened_in_child: true,
         })
-    }
-
-    /// Arranges for the child that `command` spawns to receive the exchange, and returns the
-    /// [`Share`] to finish after the spawn: [`Share::handles`] gives the [`Handles`] to send the
-    /// child for [`Responder::open`].
-    ///
-    /// # Errors
-    ///
-    /// [`ShareError`] when the system refuses, or [`ShareError::NotShareable`] for a requester made
-    /// by [`channel`], whose responder is in this process, or opened by a child.
-    pub fn share_with(&self, command: &mut Command) -> Result<Share, ShareError> {
-        let Some(child) = &self.child else {
-            return Err(ShareError::NotShareable);
-        };
-        child.share_with(self.core.mem().region(), command)
-    }
-
-    /// Returns the handles of the exchange, owned, for a child that is already running: send them
-    /// to it, in this order, and it builds its end with [`Responder::open_owned`] and a
-    /// [`Layout`] of the same three numbers as this one's.
-    ///
-    /// The first is the region. Windows has two more, the events of the two notification channels;
-    /// Linux and macOS have none. They go by `SCM_RIGHTS` on Unix, and on Windows by
-    /// `DuplicateHandle` into the child's process. They are duplicates: drop them once sent.
-    ///
-    /// # Errors
-    ///
-    /// [`ShareError`] when the system cannot duplicate a handle, or [`ShareError::NotShareable`]
-    /// for a requester made by [`channel`] or opened by a child.
-    pub fn try_clone_to_owned(&self) -> Result<Vec<OwnedHandle>, ShareError> {
-        let Some(child) = &self.child else {
-            return Err(ShareError::NotShareable);
-        };
-        child.try_clone_to_owned(self.core.mem().region())
     }
 
     /// Returns a handle with which another thread ends this requester's waits: see
@@ -463,7 +481,7 @@ impl Requester {
     }
 
     /// Starts a new epoch, for a replacement of the responder: call it before the replacement
-    /// opens the exchange.
+    /// opens the exchange, which it is given from the [`PeerHandles`] as the first one was.
     ///
     /// Requests in flight are forgotten and sequence numbers start again from 1; the
     /// [counts](Requester::counts) are kept. A [disconnect](DisconnectHandle) of the old responder
@@ -614,23 +632,21 @@ pub struct Responder {
     core: core::Responder<RegionMem, Notifier, Listener>,
     /// Notifies `core`'s own request listener.
     wake: Arc<Notifier>,
-    /// The ends a child's requester opens; `None` for an exchange made by [`channel`] and for a
-    /// responder a child opened.
-    child: Option<ChildEnds>,
 }
 
 impl Responder {
     /// Makes an exchange this process answers on and a child process will ask on: a region and two
-    /// notification channels. Share it with [`share_with`](Responder::share_with) before spawning
-    /// the child. (For a parent that asks, see [`Requester::create`].)
+    /// notification channels. Returns this process's end and the [`PeerHandles`] the child's is
+    /// built from. (For a parent that asks, see [`Requester::create`].)
     ///
     /// # Errors
     ///
     /// [`CreateError`] when the system refuses the shared memory or a notification channel.
-    pub fn create(layout: Layout) -> Result<Responder, CreateError> {
+    pub fn create(layout: Layout) -> Result<(Responder, PeerHandles), CreateError> {
         let ends = Created::new(layout, CHILD_ASKS)?;
         let wake = ends.request_listener.try_notifier();
-        Ok(Responder {
+        let peer = PeerHandles::new(ends.memory, ends.reply_listener, ends.request_notifier)?;
+        let responder = Responder {
             wake: Arc::new(wake.map_err(tutti_ipc_notify::CreateError::from)?),
             core: core::Responder::new(
                 RegionMem::new(ends.region, layout)?,
@@ -638,16 +654,12 @@ impl Responder {
                 ends.reply_notifier,
                 layout.shape(),
             ),
-            child: Some(ChildEnds {
-                listener: ends.reply_listener,
-                notifier: ends.request_notifier,
-            }),
-        })
+        };
+        Ok((responder, peer))
     }
 
     /// Opens, in a child, the exchange its parent made with [`Requester::create`], from the
-    /// [`Handles`] the parent's [`Requester::share_with`] returned. `layout` must equal the
-    /// parent's. A responder opened after a [`Requester::restart`] belongs to the new epoch.
+    /// [`Handles`] that [`PeerHandles::share_with`] gave. `layout` must equal the parent's. A responder opened after a [`Requester::restart`] belongs to the new epoch.
     ///
     /// # Errors
     ///
@@ -655,36 +667,6 @@ impl Responder {
     pub fn open(handles: Handles, layout: Layout) -> Result<Responder, OpenError> {
         let ends = Opened::inherited(handles, layout, PARENT_ASKS, REQUEST_NOTIFY, REPLY_NOTIFY)?;
         Responder::over(ends, layout)
-    }
-
-    /// Arranges for the child that `command` spawns to receive the exchange, and returns the
-    /// [`Share`] to finish after the spawn: [`Share::handles`] gives the [`Handles`] to send the
-    /// child for [`Requester::open`].
-    ///
-    /// # Errors
-    ///
-    /// [`ShareError`] when the system refuses, or [`ShareError::NotShareable`] for a responder made
-    /// by [`channel`], whose requester is in this process, or opened by a child.
-    pub fn share_with(&self, command: &mut Command) -> Result<Share, ShareError> {
-        let Some(child) = &self.child else {
-            return Err(ShareError::NotShareable);
-        };
-        child.share_with(self.core.mem().region(), command)
-    }
-
-    /// Returns the handles of the exchange, owned, for a child that is already running, which
-    /// builds its end with [`Requester::open_owned`]; as [`Requester::try_clone_to_owned`] does for
-    /// the other direction.
-    ///
-    /// # Errors
-    ///
-    /// [`ShareError`] when the system cannot duplicate a handle, or [`ShareError::NotShareable`]
-    /// for a responder made by [`channel`] or opened by a child.
-    pub fn try_clone_to_owned(&self) -> Result<Vec<OwnedHandle>, ShareError> {
-        let Some(child) = &self.child else {
-            return Err(ShareError::NotShareable);
-        };
-        child.try_clone_to_owned(self.core.mem().region())
     }
 
     /// Returns a handle with which another thread ends this responder's waits: see
@@ -758,9 +740,8 @@ impl Responder {
             })
     }
 
-    /// Opens the exchange a parent made, from the owned handles its
-    /// [`Requester::try_clone_to_owned`] returned, received in a message, and a `layout` equal to
-    /// the parent's. The checks are those of [`open`](Responder::open).
+    /// Opens the exchange a parent made, from the owned handles of its [`PeerHandles`], received in
+    /// a message, and a `layout` equal to the parent's. The checks are those of [`open`](Responder::open).
     ///
     /// The handles are the responder's from here on: they are closed when it is dropped, or at once
     /// if the exchange is refused, so a long-lived process that opens one exchange after another
@@ -785,7 +766,6 @@ impl Responder {
                 ends.notifier,
                 layout.shape(),
             ),
-            child: None,
         })
     }
 

@@ -1,24 +1,20 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::fs::{fstat, ftruncate};
-use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_getfd, fcntl_setfd};
+use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
 /// An owned OS handle: a file descriptor here, a `HANDLE` on Windows. It is what travels to
 /// another process by `SCM_RIGHTS` or `DuplicateHandle`, and what
 /// [`Region::open_owned`](crate::Region::open_owned) takes.
 pub type OwnedHandle = OwnedFd;
-
-/// The owned descriptor of the memory object; a clone keeps it open.
-#[derive(Clone, Debug)]
-pub(crate) struct Object(pub(crate) Arc<OwnedFd>);
 
 /// Why an inherited descriptor is not a usable object.
 #[derive(Debug)]
@@ -100,13 +96,13 @@ fn page_round(size: usize) -> Option<usize> {
 }
 
 /// Creates a memory object of `size` bytes (rounded up to a page) and maps it.
-pub(crate) fn create_object(size: usize) -> io::Result<(Object, Mapping)> {
+pub(crate) fn create_object(size: usize) -> io::Result<(OwnedFd, Mapping)> {
     let size = page_round(size).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
     let fd = new_object()?;
     ftruncate(&fd, size as u64)?;
     seal(&fd)?;
     let mapping = Mapping::new(fd.as_fd(), size)?;
-    Ok((Object(Arc::new(fd)), mapping))
+    Ok((fd, mapping))
 }
 
 #[cfg(target_os = "linux")]
@@ -167,36 +163,68 @@ fn seal(_fd: &OwnedFd) -> io::Result<()> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!("tutti-ipc-shm supports Linux, macOS 15 and later, and Windows");
 
-/// Takes a copy of the inherited descriptor `raw` and maps the whole object.
-pub(crate) fn open_object(raw: u64) -> Result<(Object, Mapping), ObjectError> {
-    let raw_fd = i32::try_from(raw).map_err(|_| ObjectError::BadHandle(raw))?;
-    // SAFETY: the borrow lasts for the two calls below and only reads the descriptor's flags and
-    // duplicates it; a number that names no open descriptor fails with `EBADF`, and one that names
-    // some other descriptor is rejected by the size and header checks that follow.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(raw_fd) };
-    fcntl_getfd(borrowed)?;
-    let fd = fcntl_dupfd_cloexec(borrowed, 3)?;
-    // The inherited number is not needed again: keep it from leaking into this process's own children.
-    fcntl_setfd(borrowed, FdFlags::CLOEXEC)?;
-    map_object(fd)
+/// A descriptor this process inherited and has not taken: open, with close-on-exec clear, which no
+/// descriptor std or this crate opens has. While it lives no other thread of this crate takes one,
+/// so two opens of one number cannot both close it.
+pub(crate) struct Inherited {
+    raw: i32,
+    _taking: MutexGuard<'static, ()>,
 }
 
-/// Maps the whole object `fd`, which is closed when the object is dropped, and marks it
-/// close-on-exec: a descriptor received in a message need not be.
-pub(crate) fn map_object(fd: OwnedFd) -> Result<(Object, Mapping), ObjectError> {
-    fcntl_setfd(&fd, FdFlags::CLOEXEC)?;
+impl Inherited {
+    pub(crate) fn new(raw: u64) -> Result<Inherited, ObjectError> {
+        static TAKING: Mutex<()> = Mutex::new(());
+        let refused = || ObjectError::BadHandle(raw);
+        // The standard streams are inherited too, and are never this crate's.
+        let number = i32::try_from(raw)
+            .ok()
+            .filter(|&n| n > 2)
+            .ok_or_else(refused)?;
+        let taking = TAKING.lock().unwrap_or_else(PoisonError::into_inner);
+        let inherited = Inherited {
+            raw: number,
+            _taking: taking,
+        };
+        if fcntl_getfd(inherited.borrow())?.contains(FdFlags::CLOEXEC) {
+            return Err(refused());
+        }
+        Ok(inherited)
+    }
+
+    pub(crate) fn borrow(&self) -> BorrowedFd<'_> {
+        // SAFETY: the borrow lasts no longer than `self` and only reads through the descriptor; a
+        // number that names no open descriptor fails each call with `EBADF`, and one that names
+        // some other object is refused by the seal, size and header checks.
+        unsafe { BorrowedFd::borrow_raw(self.raw) }
+    }
+
+    /// Takes the descriptor, which is this process's to close from here on.
+    pub(crate) fn take(self) -> OwnedFd {
+        // SAFETY: `new` found it open and inheritable, so it came from the parent and nothing in
+        // this process owns it; the caller has checked that it is a region, and the lock keeps
+        // another open of the same number out.
+        unsafe { OwnedFd::from_raw_fd(self.raw) }
+    }
+}
+
+/// As [`map_object`], for a handle the caller owns.
+pub(crate) fn map_owned(handle: &OwnedFd) -> Result<Mapping, ObjectError> {
+    map_object(handle.as_fd())
+}
+
+/// Maps the whole object `fd`. The mapping does not need the descriptor afterwards.
+pub(crate) fn map_object(fd: BorrowedFd<'_>) -> Result<Mapping, ObjectError> {
     // Seals first: a holder of an unsealed object could shrink it between the size and the seal
     // check, and the mapping would then be longer than the object. Once the seals are there the
     // size cannot change, so the size read after them is the size for good.
-    check_sealed(&fd)?;
-    let size = fstat(&fd)?.st_size;
+    check_sealed(fd)?;
+    let size = fstat(fd)?.st_size;
     let size = usize::try_from(size).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-    let mapping = Mapping::new(fd.as_fd(), size)?;
-    Ok((Object(Arc::new(fd)), mapping))
+    Ok(Mapping::new(fd, size)?)
 }
 
 #[cfg(target_os = "linux")]
-fn check_sealed(fd: &OwnedFd) -> Result<(), ObjectError> {
+fn check_sealed(fd: BorrowedFd<'_>) -> Result<(), ObjectError> {
     use rustix::fs::{SealFlags, fcntl_get_seals};
     let seals = fcntl_get_seals(fd).map_err(io::Error::from)?;
     if seals.contains(SealFlags::SHRINK | SealFlags::GROW) {
@@ -207,43 +235,45 @@ fn check_sealed(fd: &OwnedFd) -> Result<(), ObjectError> {
 }
 
 #[cfg(target_os = "macos")]
-fn check_sealed(_fd: &OwnedFd) -> Result<(), ObjectError> {
+fn check_sealed(_fd: BorrowedFd<'_>) -> Result<(), ObjectError> {
     Ok(())
 }
 
-/// An object on its way to a child: the descriptor stays open while this lives.
+/// A duplicate of an object's descriptor on its way to a child, open while this lives.
 #[derive(Debug)]
-pub(crate) struct Share(Object);
+pub(crate) struct Share(Arc<OwnedFd>);
 
 impl Share {
     /// The descriptor number the child holds: the same as here.
     pub(crate) fn handle(self, _child: &Child) -> io::Result<u64> {
-        Ok(self.0.0.as_raw_fd() as u64)
+        Ok(self.0.as_raw_fd() as u64)
     }
 }
 
-/// Makes the child `command` spawns inherit the object's descriptor, at the same number.
-pub(crate) fn share_with(object: &Object, command: &mut Command) -> io::Result<Share> {
-    // The closure owns a clone of the object, so the descriptor stays open (and its number stays
-    // taken) for as long as the `Command` holds the closure.
-    let kept = object.clone();
-    // SAFETY: the closure runs in the forked child before `exec` and calls only `fcntl`, which is
-    // async-signal-safe; it allocates nothing and takes no lock. `kept` keeps the descriptor open
-    // in the parent, and the child inherited it across `fork`.
+/// Makes the child `command` spawns inherit a duplicate of the object's descriptor, at the number
+/// the duplicate has here. The duplicate is the [`Share`]'s alone: the closure in `command` sees it
+/// through a `Weak`, so it closes with the `Share`, however long the `Command` lives.
+pub(crate) fn share_with(object: &OwnedFd, command: &mut Command) -> io::Result<Share> {
+    let share = Arc::new(object.try_clone()?);
+    let weak = Arc::downgrade(&share);
+    // SAFETY: the closure runs in the forked child before `exec`. It upgrades a `Weak` (an atomic
+    // count, never the last one dropped there) and calls `fcntl`, which is async-signal-safe; it
+    // allocates nothing and takes no lock.
     unsafe {
         command.pre_exec(move || {
-            // SAFETY: the descriptor is open in the child (inherited across `fork`).
-            let fd = BorrowedFd::borrow_raw(kept.0.as_raw_fd());
-            fcntl_setfd(fd, FdFlags::empty())?;
+            // Gone once the share is finished: a later spawn gets nothing.
+            if let Some(fd) = weak.upgrade() {
+                fcntl_setfd(&*fd, FdFlags::empty())?;
+            }
             Ok(())
         });
     }
-    Ok(Share(object.clone()))
+    Ok(Share(share))
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::AsFd;
 
     use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
 
@@ -267,20 +297,17 @@ mod tests {
         for seals in [SealFlags::empty(), SealFlags::SHRINK, SealFlags::GROW] {
             let fd = memfd(4096, seals);
             assert!(
-                matches!(
-                    open_object(fd.as_raw_fd() as u64),
-                    Err(ObjectError::NotSealed)
-                ),
+                matches!(map_object(fd.as_fd()), Err(ObjectError::NotSealed)),
                 "{seals:?}"
             );
         }
         let fd = memfd(4096, SealFlags::SHRINK | SealFlags::GROW);
-        assert!(open_object(fd.as_raw_fd() as u64).is_ok());
+        assert!(map_object(fd.as_fd()).is_ok());
     }
 
     #[test]
     fn a_regular_file_is_not_an_object() {
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
-        assert!(open_object(file.as_raw_fd() as u64).is_err());
+        assert!(map_object(file.as_fd()).is_err());
     }
 }

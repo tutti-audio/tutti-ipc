@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use tutti_ipc_shm::{Format, Handle, OpenError, RangeError, Region};
+use tutti_ipc_shm::{Format, Handle, OpenError, RangeError, Region, RegionHandle};
 
 const FORMAT: Format = Format {
     magic: *b"testreg!",
@@ -10,23 +10,15 @@ const FORMAT: Format = Format {
     layout: 0xfeed,
 };
 
-/// A handle for this process's own region: what a child would be given, valid here too.
-fn own_handle(region: &Region) -> Handle {
-    #[cfg(unix)]
-    {
-        use std::os::fd::{AsFd, AsRawFd};
-        Handle::new(region.as_fd().as_raw_fd() as u64)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::{AsHandle, AsRawHandle};
-        Handle::new(region.as_handle().as_raw_handle() as usize as u64)
-    }
+/// The region opened again from a duplicate of its handle, as another process opens what it was
+/// sent.
+fn again(handle: &RegionHandle, format: &Format) -> Result<Region, OpenError> {
+    Region::open_owned(handle.try_clone_to_owned().unwrap(), format)
 }
 
 #[test]
 fn a_new_region_is_zeroed_and_has_the_requested_length() {
-    let region = Region::create(1000, &FORMAT).unwrap();
+    let (region, _handle) = Region::create(1000, &FORMAT).unwrap();
     assert_eq!(region.len(), 1000);
     assert!(!region.is_empty());
     let mut bytes = [0xff; 1000];
@@ -36,8 +28,8 @@ fn a_new_region_is_zeroed_and_has_the_requested_length() {
 
 #[test]
 fn an_opened_region_is_the_same_memory() {
-    let parent = Region::create(64, &FORMAT).unwrap();
-    let child = Region::open(own_handle(&parent), &FORMAT).unwrap();
+    let (parent, handle) = Region::create(64, &FORMAT).unwrap();
+    let child = again(&handle, &FORMAT).unwrap();
     assert_eq!(child.len(), 64);
     parent
         .atomic_u64(16)
@@ -55,9 +47,8 @@ fn an_opened_region_is_the_same_memory() {
 
 #[test]
 fn the_header_is_checked_in_order_magic_version_layout() {
-    let region = Region::create(64, &FORMAT).unwrap();
-    let handle = own_handle(&region);
-    let open = |format: Format| Region::open(handle, &format).unwrap_err();
+    let (_region, handle) = Region::create(64, &FORMAT).unwrap();
+    let open = |format: Format| again(&handle, &format).unwrap_err();
     assert!(matches!(
         open(Format {
             magic: *b"otherreg",
@@ -94,7 +85,7 @@ fn a_handle_that_names_nothing_is_refused() {
 
 #[test]
 fn ranges_and_alignment_are_checked() {
-    let region = Region::create(32, &FORMAT).unwrap();
+    let (region, _handle) = Region::create(32, &FORMAT).unwrap();
     assert!(region.atomic_u32(28).is_ok());
     assert_eq!(
         region.atomic_u32(32).unwrap_err(),
@@ -135,7 +126,7 @@ fn ranges_and_alignment_are_checked() {
 
 #[test]
 fn copies_are_whole_aligned_words() {
-    let region = Region::create(64, &FORMAT).unwrap();
+    let (region, _handle) = Region::create(64, &FORMAT).unwrap();
     assert_eq!(
         region.read(4, &mut [0; 8]).unwrap_err(),
         RangeError::Misaligned {
@@ -169,7 +160,7 @@ fn copies_are_whole_aligned_words() {
 #[test]
 fn a_cell_keeps_the_mapping_alive() {
     let cell = {
-        let region = Region::create(16, &FORMAT).unwrap();
+        let (region, _) = Region::create(16, &FORMAT).unwrap();
         region.atomic_u32(4).unwrap()
     };
     cell.store(9, Ordering::Relaxed);

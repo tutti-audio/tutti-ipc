@@ -20,6 +20,10 @@ impl Os {
         Ok(Os)
     }
 
+    pub(crate) fn waiting(self) -> Os {
+        self
+    }
+
     pub(crate) fn open(_handle: Option<Handle>) -> io::Result<Os> {
         Ok(Os)
     }

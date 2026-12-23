@@ -54,10 +54,6 @@ impl RegionMem {
             region,
         })
     }
-
-    pub(crate) fn region(&self) -> &Region {
-        &self.region
-    }
 }
 
 impl Mem for RegionMem {

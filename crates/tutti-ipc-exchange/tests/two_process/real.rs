@@ -4,8 +4,8 @@ use std::sync::mpsc::{RecvError, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use tutti_ipc_exchange::{
-    Handles, Layout, OpenError, RecvReplyError, RecvReplyTimeoutError, ReplyError, Requester,
-    Responder, SendError, Share,
+    Handles, Layout, OpenError, PeerHandles, RecvReplyError, RecvReplyTimeoutError, ReplyError,
+    Requester, Responder, SendError, Share,
 };
 
 /// A wait that must end because of an event gets this long: a hang guard, never a measure.
@@ -126,12 +126,14 @@ fn spawn(args: &[&str], share: impl FnOnce(&mut Command) -> Share) -> Kill {
     }
 }
 
-fn spawn_answering(requester: &Requester, args: &[&str]) -> Kill {
-    spawn(args, |command| requester.share_with(command).unwrap())
+/// A child that answers on the exchange `peer` is for.
+fn spawn_answering(peer: &PeerHandles, args: &[&str]) -> Kill {
+    spawn(args, |command| peer.share_with(command).unwrap())
 }
 
-fn spawn_asking(responder: &Responder, args: &[&str]) -> Kill {
-    spawn(args, |command| responder.share_with(command).unwrap())
+/// A child that asks on it.
+fn spawn_asking(peer: &PeerHandles, args: &[&str]) -> Kill {
+    spawn(args, |command| peer.share_with(command).unwrap())
 }
 
 fn read_handles() -> Handles {
@@ -398,14 +400,16 @@ fn run_case(case: &Case, asker: Asker) {
     let args = [case.name, asker.child_part()];
     match asker {
         Asker::Parent => {
-            let requester = Requester::create(layout).unwrap();
-            let mut child = spawn_answering(&requester, &args);
+            let (requester, peer) = Requester::create(layout).unwrap();
+            let mut child = spawn_answering(&peer, &args);
+            drop(peer);
             (case.asks)(requester, child.link());
             child.succeeds();
         }
         Asker::Child => {
-            let responder = Responder::create(layout).unwrap();
-            let mut child = spawn_asking(&responder, &args);
+            let (responder, peer) = Responder::create(layout).unwrap();
+            let mut child = spawn_asking(&peer, &args);
+            drop(peer);
             (case.answers)(responder, child.link());
             child.succeeds();
         }
@@ -488,15 +492,17 @@ fn doomed(part: &str) {
     };
     match part {
         "asks" => {
-            let mut responder = Responder::create(layout()).unwrap();
-            let share = responder.share_with(&mut command).unwrap();
+            let (mut responder, peer) = Responder::create(layout()).unwrap();
+            let share = peer.share_with(&mut command).unwrap();
+            drop(peer);
             let child = spawned(share, command);
             responder.recv(&mut buf).unwrap();
             linger(child);
         }
         "answers" => {
-            let mut requester = Requester::create(layout()).unwrap();
-            let share = requester.share_with(&mut command).unwrap();
+            let (mut requester, peer) = Requester::create(layout()).unwrap();
+            let share = peer.share_with(&mut command).unwrap();
+            drop(peer);
             let child = spawned(share, command);
             let seq = requester.send(&[1]).unwrap();
             requester.recv(seq, &mut buf).unwrap();
@@ -558,8 +564,9 @@ fn a_disconnect_ends_the_wait_on_a_killed_child(asker: Asker) {
     let mut buf = [0; 64];
     match asker {
         Asker::Parent => {
-            let mut requester = Requester::create(layout()).unwrap();
-            let mut child = spawn_answering(&requester, &args);
+            let (mut requester, peer) = Requester::create(layout()).unwrap();
+            let mut child = spawn_answering(&peer, &args);
+            drop(peer);
             let seq = requester.send(&[1]).unwrap();
             assert_eq!(child.line_from_child(), "took");
             let watcher = kill_then_disconnect(child, requester.disconnect_handle());
@@ -571,8 +578,9 @@ fn a_disconnect_ends_the_wait_on_a_killed_child(asker: Asker) {
             watcher.join().unwrap();
         }
         Asker::Child => {
-            let mut responder = Responder::create(layout()).unwrap();
-            let child = spawn_asking(&responder, &args);
+            let (mut responder, peer) = Responder::create(layout()).unwrap();
+            let child = spawn_asking(&peer, &args);
+            drop(peer);
             let request = responder.recv(&mut buf).unwrap();
             assert_eq!(
                 responder.recv_timeout(short, &mut buf),
@@ -672,7 +680,7 @@ mod transfer {
         Some((Layout::new(n(0), n(1), n(2)).unwrap(), handles))
     }
 
-    /// Opens an end and checks that the descriptor it keeps became close-on-exec.
+    /// Opens an end and checks that it closed the descriptor it was given.
     pub(super) fn open<End>(
         layout: Layout,
         handles: Vec<OwnedHandle>,
@@ -684,9 +692,10 @@ mod transfer {
         }
         let end = open_owned(handles, layout).unwrap();
         for raw in raw {
-            // SAFETY: the end keeps the region's descriptor, the only one on Unix, open.
+            // SAFETY: the borrow only reads the descriptor's flags; a closed number fails with
+            // `EBADF`, and nothing in this process has opened one since.
             let fd = unsafe { BorrowedFd::borrow_raw(raw) };
-            assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC));
+            assert_eq!(fcntl_getfd(fd), Err(rustix::io::Errno::BADF));
         }
         end
     }
@@ -919,8 +928,9 @@ fn a_killed_child_never_hangs_a_wait_with_a_deadline(asker: Asker) {
     let mut buf = [0; 64];
     match asker {
         Asker::Parent => {
-            let mut requester = Requester::create(layout()).unwrap();
-            let mut child = spawn_answering(&requester, &args);
+            let (mut requester, peer) = Requester::create(layout()).unwrap();
+            let mut child = spawn_answering(&peer, &args);
+            drop(peer);
             let seq = requester.send(&[1]).unwrap();
             assert_eq!(child.line_from_child(), "took");
             child.child.kill().unwrap();
@@ -940,8 +950,9 @@ fn a_killed_child_never_hangs_a_wait_with_a_deadline(asker: Asker) {
             assert_eq!(requester.counts().late, 0);
         }
         Asker::Child => {
-            let mut responder = Responder::create(layout()).unwrap();
-            let mut child = spawn_asking(&responder, &args);
+            let (mut responder, peer) = Responder::create(layout()).unwrap();
+            let mut child = spawn_asking(&peer, &args);
+            drop(peer);
             responder.recv_timeout(GUARD, &mut buf).unwrap();
             child.child.kill().unwrap();
             child.child.wait().unwrap();
@@ -956,13 +967,13 @@ fn a_killed_child_never_hangs_a_wait_with_a_deadline(asker: Asker) {
 /// The parent's restart and the requester's replacement of a disconnected responder: only a child
 /// that answers is replaced on the same exchange.
 fn a_restart_supersedes_the_old_child_and_a_new_one_answers() {
-    let mut requester = Requester::create(layout()).unwrap();
-    let mut old = spawn_answering(&requester, &["zombie"]);
+    let (mut requester, peer) = Requester::create(layout()).unwrap();
+    let mut old = spawn_answering(&peer, &["zombie"]);
     let first = requester.send(b"first").unwrap();
     assert_eq!(old.line_from_child(), "took");
 
     requester.restart();
-    let mut new = spawn_answering(&requester, &["echo"]);
+    let mut new = spawn_answering(&peer, &["echo"]);
     assert_eq!(new.line_from_child(), "ready");
     let again = requester.send(b"again").unwrap();
     assert_eq!(again.get(), first.get(), "the numbers start again");
@@ -999,15 +1010,15 @@ fn exchanges_sent_to_a_running_child_leave_nothing_open(asker: Asker) {
     for i in 0..EXCHANGES {
         match asker {
             Asker::Parent => {
-                let mut requester = Requester::create(layout).unwrap();
-                sender.send(&child.0, layout, requester.try_clone_to_owned().unwrap());
+                let (mut requester, peer) = Requester::create(layout).unwrap();
+                sender.send(&child.0, layout, peer.into());
                 let seq = requester.send(&[i as u8]).unwrap();
                 assert_eq!(requester.recv_timeout(seq, GUARD, &mut buf), Ok(1));
                 assert_eq!(buf[0], i as u8 + 1);
             }
             Asker::Child => {
-                let mut responder = Responder::create(layout).unwrap();
-                sender.send(&child.0, layout, responder.try_clone_to_owned().unwrap());
+                let (mut responder, peer) = Responder::create(layout).unwrap();
+                sender.send(&child.0, layout, peer.into());
                 let request = responder.recv_timeout(GUARD, &mut buf).unwrap();
                 responder
                     .reply(request.seq, &answer(&buf[..request.len]))
@@ -1028,8 +1039,8 @@ fn exchanges_sent_to_a_running_child_leave_nothing_open(asker: Asker) {
 
 /// The replacement of a killed responder is served, whatever the old handle still does.
 fn an_old_disconnect_handle_does_nothing_to_a_replacement() {
-    let mut requester = Requester::create(layout()).unwrap();
-    let mut old = spawn_answering(&requester, &["hang", "answers"]);
+    let (mut requester, peer) = Requester::create(layout()).unwrap();
+    let mut old = spawn_answering(&peer, &["hang", "answers"]);
     let seq = requester.send(&[1]).unwrap();
     assert_eq!(old.line_from_child(), "took");
     drop(old);
@@ -1042,7 +1053,7 @@ fn an_old_disconnect_handle_does_nothing_to_a_replacement() {
     );
 
     requester.restart();
-    let mut new = spawn_answering(&requester, &["echo"]);
+    let mut new = spawn_answering(&peer, &["echo"]);
     assert_eq!(new.line_from_child(), "ready");
     handle.disconnect();
     let again = requester.send(&[7]).unwrap();
@@ -1057,12 +1068,12 @@ fn a_child_of_another_layout_or_side_is_refused(asker: Asker) {
         let args = [role, asker.child_part()];
         match asker {
             Asker::Parent => {
-                let requester = Requester::create(layout()).unwrap();
-                spawn_answering(&requester, &args).succeeds();
+                let (_requester, peer) = Requester::create(layout()).unwrap();
+                spawn_answering(&peer, &args).succeeds();
             }
             Asker::Child => {
-                let responder = Responder::create(layout()).unwrap();
-                spawn_asking(&responder, &args).succeeds();
+                let (_responder, peer) = Responder::create(layout()).unwrap();
+                spawn_asking(&peer, &args).succeeds();
             }
         }
     }

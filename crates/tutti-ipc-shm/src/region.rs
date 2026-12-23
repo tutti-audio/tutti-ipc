@@ -36,17 +36,21 @@ pub struct Format {
 
 struct Inner {
     mapping: sys::Mapping,
-    object: sys::Object,
     /// Payload bytes.
     len: usize,
 }
 
-/// A fixed-size memory region shared between processes.
+/// A fixed-size memory region shared between processes: the mapping, and no handle.
 ///
-/// A parent [`create`](Region::create)s it, [`share_with`](Region::share_with)s it with a child it
-/// spawns, and the child [`open`](Region::open)s it from the [`Handle`] it was given. The
-/// region is anonymous: no name in the file system or the object namespace reaches it, only an
-/// inherited handle.
+/// [`create`](Region::create) returns the region and, apart from it, the [`RegionHandle`] that
+/// another process is given. A parent shares the handle with a child it spawns
+/// ([`RegionHandle::share_with`]) and the child [`open`](Region::open)s it from the [`Handle`]
+/// number it was sent. The region is anonymous: no name in the file system or the object namespace
+/// reaches it, only a handle.
+///
+/// A mapped region keeps no file descriptor or `HANDLE` open: the memory lives for as long as some
+/// process maps it or holds a handle to it. So a process with many regions runs out of address
+/// space long before it runs out of descriptors.
 ///
 /// Both processes map the whole region. A byte of it can be written by the other process at any
 /// moment, so the region offers no `&[u8]` and no `&mut [u8]`: it offers atomic cells
@@ -68,24 +72,70 @@ struct Inner {
 ///   sized once. It cannot be sealed. Whether a peer can truncate it afterwards is answered by
 ///   the `macos_truncate` test in this crate: a second `ftruncate` of a POSIX shared memory
 ///   object is refused with `EINVAL`, so the size a peer sees cannot change.
-/// - Windows: an unnamed pagefile-backed section, which cannot shrink. Nothing is inherited:
-///   [`Share::handle`] duplicates the handle into the one child it is for.
+/// - Windows: an unnamed pagefile-backed section, which cannot shrink. Nothing is inherited at the
+///   spawn: [`Share::handle`] duplicates the handle into the one child it is for.
 ///
 /// ```
 /// use tutti_ipc_shm::{Format, Region};
 /// use std::sync::atomic::Ordering;
 ///
 /// let format = Format { magic: *b"example!", version: 1, layout: 0 };
-/// let region = Region::create(64, &format)?;
+/// let (region, handle) = Region::create(64, &format)?;
+/// // Opened here as another process would open what it was sent.
+/// let other = Region::open_owned(handle.into(), &format)?;
 /// region.atomic_u64(8)?.store(7, Ordering::Release);
 /// let mut bytes = [0; 8];
-/// region.read(8, &mut bytes)?;
+/// other.read(8, &mut bytes)?;
 /// assert_eq!(u64::from_ne_bytes(bytes), 7);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone)]
 pub struct Region {
     inner: Arc<Inner>,
+}
+
+/// The handle of a region's memory object, apart from any mapping: what another process is given.
+///
+/// It is a file descriptor on Unix and the section's `HANDLE` on Windows, owned: dropping it
+/// closes it. The [`Region`]s already mapped, here or elsewhere, do not need it.
+#[derive(Debug)]
+pub struct RegionHandle(OwnedHandle);
+
+impl RegionHandle {
+    /// Arranges for the child that `command` spawns to receive the region, and returns the
+    /// [`Share`] to finish after the spawn: [`Share::handle`] gives the number to send the child
+    /// for [`Region::open`].
+    ///
+    /// The `Share` has a duplicate of this handle, so this one may be dropped before the spawn. On
+    /// Unix the child inherits the duplicate at the same number (the call adds a `pre_exec` step to
+    /// `command`; every other descriptor stays close-on-exec). On Windows nothing is inherited; see
+    /// [`Share`].
+    ///
+    /// # Errors
+    ///
+    /// [`ShareError::Io`] when the system refuses.
+    pub fn share_with(&self, command: &mut Command) -> Result<Share, ShareError> {
+        Ok(Share::new(sys::share_with(&self.0, command)?))
+    }
+
+    /// An owned duplicate of the handle, to send to another process, which opens it with
+    /// [`Region::open_owned`]; as
+    /// [`BorrowedFd::try_clone_to_owned`](https://doc.rust-lang.org/std/os/fd/struct.BorrowedFd.html#method.try_clone_to_owned).
+    /// The duplicate is not inherited by children. To send this handle itself, convert it:
+    /// `OwnedHandle::from(handle)`.
+    ///
+    /// # Errors
+    ///
+    /// The system's error when it cannot duplicate the handle.
+    pub fn try_clone_to_owned(&self) -> io::Result<OwnedHandle> {
+        self.0.try_clone()
+    }
+}
+
+impl From<RegionHandle> for OwnedHandle {
+    fn from(handle: RegionHandle) -> OwnedHandle {
+        handle.0
+    }
 }
 
 impl fmt::Debug for Region {
@@ -97,7 +147,8 @@ impl fmt::Debug for Region {
 }
 
 impl Region {
-    /// Creates a zeroed region of `len` payload bytes and stamps `format` into its header.
+    /// Creates a zeroed region of `len` payload bytes and stamps `format` into its header. Returns
+    /// it mapped here, and the handle of its memory to give to another process.
     ///
     /// The magic is stored last, with release ordering: a peer that reads the magic sees the rest
     /// of the header.
@@ -106,7 +157,7 @@ impl Region {
     ///
     /// [`CreateError::TooLarge`] when `len` plus the header overflows, [`CreateError::Io`] when
     /// the system refuses the memory object or its mapping.
-    pub fn create(len: usize, format: &Format) -> Result<Region, CreateError> {
+    pub fn create(len: usize, format: &Format) -> Result<(Region, RegionHandle), CreateError> {
         let size = len
             .checked_add(HEADER)
             .ok_or(CreateError::TooLarge { len })?;
@@ -116,72 +167,56 @@ impl Region {
         header_u64(&mapping, LAYOUT_AT).store(format.layout, Ordering::Relaxed);
         header_u64(&mapping, LEN_AT).store(len as u64, Ordering::Relaxed);
         header_u64(&mapping, MAGIC_AT).store(u64::from_ne_bytes(format.magic), Ordering::Release);
-        Ok(Region {
-            inner: Arc::new(Inner {
-                mapping,
-                object,
-                len,
-            }),
-        })
+        let region = Region {
+            inner: Arc::new(Inner { mapping, len }),
+        };
+        Ok((region, RegionHandle(object)))
     }
 
-    /// Opens the region a parent shared, from the [`Handle`] [`share_with`](Region::share_with)
-    /// returned there.
+    /// Opens the region a parent shared, from the [`Handle`] its
+    /// [`share_with`](RegionHandle::share_with) gave.
     ///
     /// Checks the header against `format` and the object's size against the header before any
-    /// payload byte is used. The inherited descriptor or handle is duplicated; the original stays
-    /// open in this process until it exits (on Unix it is marked close-on-exec, so this process's
-    /// own children do not inherit it): a process that opens many regions in its life receives
-    /// them as owned handles instead ([`open_owned`](Region::open_owned)).
+    /// payload byte is used. The handle is taken: once the region is mapped and checked it is
+    /// closed, and the number names nothing. Only a handle that was given to this process and not
+    /// opened yet is taken: on Unix one that is not close-on-exec, on Windows one that is
+    /// inheritable, as [`Share`] gives them and no handle this process opened itself is. A refused
+    /// handle is left as it was.
     ///
     /// # Errors
     ///
     /// [`OpenError::BadMagic`], [`OpenError::Version`] and [`OpenError::Layout`] when the header
     /// is not `format`; [`OpenError::TooSmall`] when the object is shorter than its header says;
     /// [`OpenError::NotSealed`] on Linux for an object that can still shrink;
-    /// [`OpenError::BadHandle`] and [`OpenError::Io`] when `handle` is not a mappable object.
+    /// [`OpenError::BadHandle`] and [`OpenError::Io`] when `handle` is not an inherited, mappable
+    /// object.
     pub fn open(handle: Handle, format: &Format) -> Result<Region, OpenError> {
-        Region::checked(sys::open_object(handle.get()), format)
+        let inherited = sys::Inherited::new(handle.get()).map_err(refused)?;
+        let region = Region::checked(sys::map_object(inherited.borrow()), format)?;
+        // Closed here; a handle the system will not give up stays, and the region is open all the
+        // same.
+        drop(inherited.take());
+        Ok(region)
     }
 
     /// Opens a region from a handle this process owns, received in a message from the process that
-    /// made it ([`try_clone_to_owned`](Region::try_clone_to_owned) there). The checks are those of
-    /// [`open`](Region::open).
+    /// made it. The checks are those of [`open`](Region::open).
     ///
-    /// The handle is the region's from here on: it is closed when the last clone and cell are
-    /// dropped, or at once if the region is refused. On Unix the descriptor is marked
-    /// close-on-exec, whatever it arrived as. On Windows the handle keeps the inheritance it was
-    /// made with (`DuplicateHandle` with inheritance off gives one that is not inherited).
+    /// The handle is closed before this returns, whether the region is opened or refused.
     ///
     /// # Errors
     ///
     /// As [`open`](Region::open).
     pub fn open_owned(handle: OwnedHandle, format: &Format) -> Result<Region, OpenError> {
-        Region::checked(sys::map_object(handle), format)
-    }
-
-    /// An owned duplicate of the region's handle, to send to another process, which opens it with
-    /// [`open_owned`](Region::open_owned); as
-    /// [`BorrowedFd::try_clone_to_owned`](https://doc.rust-lang.org/std/os/fd/struct.BorrowedFd.html#method.try_clone_to_owned).
-    /// The duplicate is not inherited by children, and the sender may drop it once it is sent.
-    ///
-    /// # Errors
-    ///
-    /// The system's error when it cannot duplicate the handle.
-    pub fn try_clone_to_owned(&self) -> io::Result<OwnedHandle> {
-        self.inner.object.0.try_clone()
+        Region::checked(sys::map_owned(&handle), format)
     }
 
     /// Checks the header of a mapped object against `format`.
     fn checked(
-        mapped: Result<(sys::Object, sys::Mapping), sys::ObjectError>,
+        mapped: Result<sys::Mapping, sys::ObjectError>,
         format: &Format,
     ) -> Result<Region, OpenError> {
-        let (object, mapping) = mapped.map_err(|error| match error {
-            sys::ObjectError::Io(error) => OpenError::Io(error),
-            sys::ObjectError::BadHandle(raw) => OpenError::BadHandle(raw),
-            sys::ObjectError::NotSealed => OpenError::NotSealed,
-        })?;
+        let mapping = mapped.map_err(refused)?;
         if mapping.len() < HEADER {
             return Err(OpenError::TooSmall {
                 needed: HEADER,
@@ -221,27 +256,8 @@ impl Region {
                 actual,
             })?;
         Ok(Region {
-            inner: Arc::new(Inner {
-                mapping,
-                object,
-                len,
-            }),
+            inner: Arc::new(Inner { mapping, len }),
         })
-    }
-
-    /// Arranges for the child that `command` spawns to receive this region, and returns the
-    /// [`Share`] to finish after the spawn: [`Share::handle`] gives the number to send the child
-    /// for [`Region::open`].
-    ///
-    /// On Unix the child inherits the descriptor at the same number (the call adds a `pre_exec`
-    /// step to `command`, which owns what keeps the descriptor open; every other descriptor stays
-    /// close-on-exec). On Windows nothing is inherited; see [`Share`].
-    ///
-    /// # Errors
-    ///
-    /// [`ShareError::Io`] when the system refuses.
-    pub fn share_with(&self, command: &mut Command) -> Result<Share, ShareError> {
-        Ok(Share::new(sys::share_with(&self.inner.object, command)?))
     }
 
     /// Returns the payload length in bytes.
@@ -374,6 +390,14 @@ impl Region {
     }
 }
 
+fn refused(error: sys::ObjectError) -> OpenError {
+    match error {
+        sys::ObjectError::Io(error) => OpenError::Io(error),
+        sys::ObjectError::BadHandle(raw) => OpenError::BadHandle(raw),
+        sys::ObjectError::NotSealed => OpenError::NotSealed,
+    }
+}
+
 fn header_u32(mapping: &sys::Mapping, at: usize) -> &AtomicU32 {
     debug_assert!(at.is_multiple_of(4) && at + 4 <= HEADER && mapping.len() >= HEADER);
     // SAFETY: `at` is a multiple of 4 inside the header, which is inside the page-aligned
@@ -388,18 +412,18 @@ fn header_u64(mapping: &sys::Mapping, at: usize) -> &AtomicU64 {
 }
 
 #[cfg(unix)]
-impl std::os::fd::AsFd for Region {
+impl std::os::fd::AsFd for RegionHandle {
     /// The descriptor of the memory object, for a caller that needs to hand it on by other means.
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        std::os::fd::AsFd::as_fd(&*self.inner.object.0)
+        std::os::fd::AsFd::as_fd(&self.0)
     }
 }
 
 #[cfg(windows)]
-impl std::os::windows::io::AsHandle for Region {
+impl std::os::windows::io::AsHandle for RegionHandle {
     /// The handle of the section.
     fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
-        std::os::windows::io::AsHandle::as_handle(&*self.inner.object.0)
+        std::os::windows::io::AsHandle::as_handle(&self.0)
     }
 }
 
@@ -448,7 +472,7 @@ shared_cell!(SharedU64, AtomicU64, "64-bit");
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
 
     use super::*;
 
@@ -470,29 +494,90 @@ mod tests {
         }
     }
 
-    /// The owned form makes the checks `open` makes, and leaves the descriptor close-on-exec.
+    /// Whether the number names an open descriptor. The tests ask about numbers far above any
+    /// this process hands out by itself.
+    fn is_open(raw: i32) -> bool {
+        // SAFETY: the borrow only reads the descriptor's flags; a closed number fails with `EBADF`.
+        rustix::io::fcntl_getfd(unsafe { BorrowedFd::borrow_raw(raw) }).is_ok()
+    }
+
+    /// A duplicate of the handle's descriptor at a number of 500 or more, as a child has it
+    /// (`inherited`) or as this process opens its own.
+    fn far(handle: &RegionHandle, at_least: i32, inherited: bool) -> i32 {
+        use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
+        let fd = fcntl_dupfd_cloexec(handle, at_least).unwrap();
+        if inherited {
+            fcntl_setfd(&fd, FdFlags::empty()).unwrap();
+        }
+        fd.into_raw_fd()
+    }
+
+    /// The owned form makes the checks `open` makes, and closes the descriptor either way.
     #[test]
-    fn an_owned_handle_is_checked_and_becomes_close_on_exec() {
-        use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
+    fn an_owned_handle_is_checked_and_closed() {
+        use std::os::fd::{FromRawFd, OwnedFd};
 
-        let region = Region::create(100, &FORMAT).unwrap();
-        let owned = region.try_clone_to_owned().unwrap();
-        assert!(fcntl_getfd(&owned).unwrap().contains(FdFlags::CLOEXEC));
-        // As a descriptor received without `MSG_CMSG_CLOEXEC` is.
-        fcntl_setfd(&owned, FdFlags::empty()).unwrap();
-        let opened = Region::open_owned(owned, &FORMAT).unwrap();
-        assert!(fcntl_getfd(&opened).unwrap().contains(FdFlags::CLOEXEC));
-        opened.atomic_u64(0).unwrap().store(7, Ordering::Relaxed);
-        assert_eq!(region.atomic_u64(0).unwrap().load(Ordering::Relaxed), 7);
+        let (region, handle) = Region::create(100, &FORMAT).unwrap();
+        let other = Format {
+            version: 4,
+            ..FORMAT
+        };
+        for (format, accepted) in [(&FORMAT, true), (&other, false)] {
+            let raw = far(&handle, 500, false);
+            // SAFETY: `far` gave up the descriptor it just made.
+            let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+            let opened = Region::open_owned(owned, format);
+            assert!(!is_open(raw), "accepted: {accepted}");
+            match opened {
+                Ok(opened) => {
+                    assert!(accepted);
+                    opened.atomic_u64(0).unwrap().store(7, Ordering::Relaxed);
+                    assert_eq!(region.atomic_u64(0).unwrap().load(Ordering::Relaxed), 7);
+                }
+                Err(error) => assert!(
+                    matches!(error, OpenError::Version { ours: 4, theirs: 3 }),
+                    "{error:?}"
+                ),
+            }
+        }
+    }
 
+    /// Only a descriptor given to this process and not opened yet is taken: the number is closed
+    /// once the region is mapped, and left alone when it is refused.
+    #[test]
+    fn an_inherited_handle_is_closed_once_mapped_and_only_an_inherited_one_is_taken() {
+        let (_region, handle) = Region::create(100, &FORMAT).unwrap();
+        let open = |raw: i32, format: &Format| Region::open(Handle::new(raw as u64), format);
+
+        let own = far(&handle, 600, false);
+        assert!(matches!(open(own, &FORMAT), Err(OpenError::BadHandle(_))));
+        assert!(is_open(own), "this process's own descriptor is not taken");
+
+        let given = far(&handle, 700, true);
         let other = Format {
             version: 4,
             ..FORMAT
         };
         assert!(matches!(
-            Region::open_owned(region.try_clone_to_owned().unwrap(), &other),
-            Err(OpenError::Version { ours: 4, theirs: 3 })
+            open(given, &other),
+            Err(OpenError::Version { .. })
         ));
+        assert!(is_open(given), "a refused descriptor is left as it was");
+        let opened = open(given, &FORMAT).unwrap();
+        assert!(!is_open(given), "closed once mapped");
+        assert_eq!(opened.len(), 100);
+        assert!(
+            open(given, &FORMAT).is_err(),
+            "there is nothing left to take"
+        );
+    }
+
+    /// The conversion gives the handle's own descriptor, not a duplicate.
+    #[test]
+    fn a_handle_converts_to_the_descriptor_it_owns() {
+        let (_region, handle) = Region::create(100, &FORMAT).unwrap();
+        let raw = std::os::fd::AsFd::as_fd(&handle).as_raw_fd();
+        assert_eq!(std::os::fd::OwnedFd::from(handle).as_raw_fd(), raw);
     }
 
     #[cfg(target_os = "linux")]
@@ -507,8 +592,8 @@ mod tests {
         ));
     }
 
-    fn open_again(region: &Region) -> Result<Region, OpenError> {
-        Region::open(Handle::new(region.as_fd().as_raw_fd() as u64), &FORMAT)
+    fn open_again(handle: &RegionHandle) -> Result<Region, OpenError> {
+        Region::open_owned(handle.try_clone_to_owned().unwrap(), &FORMAT)
     }
 
     /// A peer that scribbles the header: every field read from the other side is checked, and a
@@ -516,14 +601,14 @@ mod tests {
     #[test]
     fn a_scribbled_header_is_refused_by_name_or_bounded() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        let region = Region::create(100, &FORMAT).unwrap();
+        let (region, handle) = Region::create(100, &FORMAT).unwrap();
         let mapping = &region.inner.mapping;
         let object_len = mapping.len();
         for _ in 0..200 {
             let junk = rng.next();
             header_u64(mapping, MAGIC_AT).store(junk, Ordering::Relaxed);
             if junk != u64::from_ne_bytes(FORMAT.magic) {
-                assert!(matches!(open_again(&region), Err(OpenError::BadMagic)));
+                assert!(matches!(open_again(&handle), Err(OpenError::BadMagic)));
             }
             header_u64(mapping, MAGIC_AT)
                 .store(u64::from_ne_bytes(FORMAT.magic), Ordering::Relaxed);
@@ -531,19 +616,19 @@ mod tests {
             let version = (rng.next() as u32) | 4;
             header_u32(mapping, VERSION_AT).store(version, Ordering::Relaxed);
             assert!(matches!(
-                open_again(&region),
+                open_again(&handle),
                 Err(OpenError::Version { ours: 3, theirs }) if theirs == version
             ));
             header_u32(mapping, VERSION_AT).store(3, Ordering::Relaxed);
 
             let layout = rng.next() | 0x100;
             header_u64(mapping, LAYOUT_AT).store(layout, Ordering::Relaxed);
-            assert!(matches!(open_again(&region), Err(OpenError::Layout { .. })));
+            assert!(matches!(open_again(&handle), Err(OpenError::Layout { .. })));
             header_u64(mapping, LAYOUT_AT).store(0x55, Ordering::Relaxed);
 
             let len = rng.next();
             header_u64(mapping, LEN_AT).store(len, Ordering::Relaxed);
-            match open_again(&region) {
+            match open_again(&handle) {
                 Ok(opened) => {
                     assert!(opened.len() as u64 == len && len as usize + HEADER <= object_len)
                 }
@@ -552,7 +637,7 @@ mod tests {
             }
             header_u64(mapping, LEN_AT).store(100, Ordering::Relaxed);
         }
-        assert!(open_again(&region).is_ok(), "the restored header opens");
+        assert!(open_again(&handle).is_ok(), "the restored header opens");
     }
 
     #[cfg(target_os = "linux")]
@@ -567,7 +652,7 @@ mod tests {
         ftruncate(&fd, 8).unwrap();
         fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW).unwrap();
         assert!(matches!(
-            Region::open(Handle::new(fd.as_raw_fd() as u64), &FORMAT),
+            Region::open_owned(fd, &FORMAT),
             Err(OpenError::TooSmall {
                 needed: HEADER,
                 actual: 8

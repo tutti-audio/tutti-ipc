@@ -26,6 +26,10 @@ loom.workspace = true
 name = "two_process"
 harness = false
 
+[[test]]
+name = "descriptors"
+harness = false
+
 [[example]]
 name = "ping_pong"
 

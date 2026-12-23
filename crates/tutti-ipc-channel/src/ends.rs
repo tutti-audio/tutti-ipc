@@ -63,7 +63,7 @@ impl HandleSender {
 
     /// Sends one message with `handles`, which arrive as handles of the child's own with exactly
     /// this message, such as those of
-    /// [`Requester::try_clone_to_owned`](https://docs.rs/tutti-ipc-exchange). The caller keeps
+    /// a [`PeerHandles`](https://docs.rs/tutti-ipc-exchange). The caller keeps
     /// its handles and may drop them once this returns.
     ///
     /// On Windows, call it after [`Share::handles`](crate::Share::handles), which names the child.

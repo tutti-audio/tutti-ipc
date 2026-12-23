@@ -49,7 +49,7 @@ pub fn channel(word: SharedU32) -> Result<(Notifier, Listener), CreateError> {
         },
         Listener {
             word,
-            os: for_listener,
+            os: for_listener.waiting(),
         },
     ))
 }
@@ -172,7 +172,7 @@ impl Notifier {
 /// use tutti_ipc_notify::channel;
 /// use tutti_ipc_shm::{Format, Region};
 ///
-/// let region = Region::create(64, &Format { magic: *b"notifier", version: 1, layout: 0 })?;
+/// let (region, _) = Region::create(64, &Format { magic: *b"notifier", version: 1, layout: 0 })?;
 /// let (notifier, listener) = channel(region.atomic_u32(0)?)?;
 /// notifier.notify();
 /// notifier.notify();
@@ -197,7 +197,7 @@ impl Listener {
     pub fn open(word: SharedU32, handle: Option<Handle>) -> Result<Listener, OpenError> {
         Ok(Listener {
             word,
-            os: Os::open(handle)?,
+            os: Os::open(handle)?.waiting(),
         })
     }
 
@@ -211,7 +211,7 @@ impl Listener {
     pub fn open_owned(word: SharedU32, handle: Option<OwnedHandle>) -> Result<Listener, OpenError> {
         Ok(Listener {
             word,
-            os: Os::open_owned(handle)?,
+            os: Os::open_owned(handle)?.waiting(),
         })
     }
 
@@ -297,7 +297,7 @@ mod tests {
             version: 1,
             layout: 0,
         };
-        let region = Region::create(64, &format).unwrap();
+        let (region, _) = Region::create(64, &format).unwrap();
         let (notifier, listener) = channel(region.atomic_u32(0).unwrap()).unwrap();
         // A hang guard: a wait that never ends fails the run.
         std::thread::spawn(|| {
@@ -323,7 +323,7 @@ mod tests {
             version: 1,
             layout: 0,
         };
-        let region = Region::create(64, &format).unwrap();
+        let (region, _) = Region::create(64, &format).unwrap();
         let word = || region.atomic_u32(0).unwrap();
         let (notifier, listener) = channel(word()).unwrap();
         let clone = notifier.try_clone().unwrap();

@@ -66,11 +66,11 @@ fn hang_guard() {
 
 /// The two ends made each way there is, the child's end opened here from owned handles.
 fn pairs(layout: Layout) -> [(Requester, Responder); 3] {
-    let requester = Requester::create(layout).unwrap();
-    let handles = requester.try_clone_to_owned().unwrap();
+    let (requester, peer) = Requester::create(layout).unwrap();
+    let handles = peer.try_clone_to_owned().unwrap();
     let parent_asks = (requester, Responder::open_owned(handles, layout).unwrap());
-    let responder = Responder::create(layout).unwrap();
-    let handles = responder.try_clone_to_owned().unwrap();
+    let (responder, peer) = Responder::create(layout).unwrap();
+    let handles = peer.into();
     let child_asks = (Requester::open_owned(handles, layout).unwrap(), responder);
     [channel(layout).unwrap(), parent_asks, child_asks]
 }

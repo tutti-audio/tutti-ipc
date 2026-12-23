@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use tutti_ipc_notify::{Listener, Notifier, channel};
-use tutti_ipc_shm::{Format, Handle, Region, Share};
+use tutti_ipc_shm::{Format, Handle, Region, RegionHandle, Share};
 
 const FORMAT: Format = Format {
     magic: *b"notifies",
@@ -44,6 +44,7 @@ impl Drop for Kill {
 /// The parent's side: its two ends, and the two it gives to the child.
 struct Pair {
     region: Region,
+    memory: RegionHandle,
     to_child: Notifier,
     from_child: Listener,
     child_listens: Listener,
@@ -58,11 +59,12 @@ struct Ends {
 }
 
 fn pair() -> Pair {
-    let region = Region::create(256, &FORMAT).unwrap();
+    let (region, memory) = Region::create(256, &FORMAT).unwrap();
     let (to_child, child_listens) = channel(region.atomic_u32(WORD_A).unwrap()).unwrap();
     let (child_notifies, from_child) = channel(region.atomic_u32(WORD_B).unwrap()).unwrap();
     Pair {
         region,
+        memory,
         to_child,
         from_child,
         child_listens,
@@ -75,7 +77,7 @@ fn pair() -> Pair {
 fn spawn_child(pair: &Pair, name: &str) -> Kill {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.arg("child").arg(name).stdin(Stdio::piped());
-    let region = pair.region.share_with(&mut command).unwrap();
+    let region = pair.memory.share_with(&mut command).unwrap();
     let a = pair.child_listens.share().unwrap();
     let b = pair.child_notifies.share().unwrap();
     let mut child = Kill(command.spawn().unwrap());
@@ -191,10 +193,8 @@ fn a_killed_child_does_not_hang_the_parent() {
 /// Unix only: it opens the notifier in this process, with no handle to give.
 #[cfg(unix)]
 fn a_notification_through_another_mapping_wakes_a_parked_waiter() {
-    use std::os::fd::{AsFd, AsRawFd};
     let pair = pair();
-    let own = Handle::new(pair.region.as_fd().as_raw_fd() as u64);
-    let other = Region::open(own, &FORMAT).unwrap();
+    let other = Region::open_owned(pair.memory.try_clone_to_owned().unwrap(), &FORMAT).unwrap();
     let notifier = Notifier::open(other.atomic_u32(WORD_A).unwrap(), None).unwrap();
     let word = pair.region.atomic_u32(WORD_A).unwrap();
     let thread = std::thread::spawn(move || {

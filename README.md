@@ -33,18 +33,19 @@ match requester.recv_timeout(seq, Duration::from_millis(5), &mut reply) {
 }
 ```
 
-For two processes, make the `Requester` with `Requester::create`, call
-`requester.share_with(&mut command)?` before the spawn and `share.handles(&child)?` after it, send the
+For two processes, make the exchange with `let (requester, peer) = Requester::create(layout)?`, call
+`peer.share_with(&mut command)?` before the spawn and `share.handles(&child)?` after it, send the
 child `handles.to_string()` (a line on its standard input, say), and open the other end there with
-`Responder::open(line.trim().parse()?, layout)`.
+`Responder::open(line.trim().parse()?, layout)`. Then drop `peer`: neither process keeps a file
+descriptor for the exchange (Linux and macOS; the exchange's crate docs say what Windows keeps).
 
-A child that is already running is sent `requester.try_clone_to_owned()?` in a message instead
+A child that is already running is sent `Vec::<OwnedHandle>::from(peer)` in a message instead
 (`SCM_RIGHTS` on Unix, `DuplicateHandle` on Windows) and calls `Responder::open_owned`, which leaves
 nothing open once the responder is dropped. The thread that sees a child exit ends the requester's
 waits with `requester.disconnect_handle()`.
 
 For a child that asks and a parent that answers, the parent makes `Responder::create` and shares it
-the same way, and the child opens `Requester::open` (or `open_owned`). `recv` waits with no
+the same way from the `peer` it returns, and the child opens `Requester::open` (or `open_owned`). `recv` waits with no
 deadline; a `disconnect_handle()` on either end stops it when the thread that sees the other process
 exit calls it.
 

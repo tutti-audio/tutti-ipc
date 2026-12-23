@@ -151,12 +151,6 @@ pub enum ShareError {
     /// A notification end could not be shared.
     #[error("sharing the exchange's notification end failed")]
     Notify(#[from] tutti_ipc_notify::ShareError),
-    /// This end has no other end to give a child: it came from [`channel`](crate::channel), whose
-    /// other end is in this process, or a child opened it. Make the exchange with
-    /// [`Requester::create`](crate::Requester::create) or
-    /// [`Responder::create`](crate::Responder::create).
-    #[error("this end has no other end to give a child")]
-    NotShareable,
 }
 
 /// Why text is not a [`Handles`](crate::Handles).

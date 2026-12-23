@@ -1,14 +1,18 @@
 #[cfg(unix)]
+use std::os::fd::IntoRawFd;
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use tutti_ipc_exchange::Handles;
+use rustix::io::{FdFlags, fcntl_setfd};
+#[cfg(unix)]
+use tutti_ipc_exchange::{Handles, PeerHandles};
 use tutti_ipc_exchange::{
     Layout, OpenError, RecvReplyError, RecvReplyTimeoutError, ReplyError, Requester, Responder,
-    SendError, ShareError, TryRecvReplyError, channel,
+    SendError, TryRecvReplyError, channel,
 };
 
 /// A wait that must end because of an event gets this long: a hang guard, never a measure.
@@ -36,11 +40,11 @@ fn answer(request: &[u8]) -> Vec<u8> {
 /// with the child's end opened here from owned handles.
 fn pairs(layout: Layout) -> [(&'static str, Requester, Responder); 3] {
     let in_process = channel(layout).unwrap();
-    let requester = Requester::create(layout).unwrap();
-    let handles = requester.try_clone_to_owned().unwrap();
+    let (requester, peer) = Requester::create(layout).unwrap();
+    let handles = peer.try_clone_to_owned().unwrap();
     let parent_asks = (requester, Responder::open_owned(handles, layout).unwrap());
-    let responder = Responder::create(layout).unwrap();
-    let handles = responder.try_clone_to_owned().unwrap();
+    let (responder, peer) = Responder::create(layout).unwrap();
+    let handles = peer.into();
     let child_asks = (Requester::open_owned(handles, layout).unwrap(), responder);
     [
         ("one process", in_process.0, in_process.1),
@@ -226,8 +230,8 @@ fn a_disconnect_from_another_thread_ends_a_wait_with_no_deadline() {
 /// 1 again, from taking the first one's replies for its own.
 #[test]
 fn an_exchange_has_one_requester_in_its_life() {
-    let mut responder = Responder::create(layout()).unwrap();
-    let owned = || responder.try_clone_to_owned().unwrap();
+    let (mut responder, peer) = Responder::create(layout()).unwrap();
+    let owned = || peer.try_clone_to_owned().unwrap();
     let (first, second) = (owned(), owned());
     let mut requester = Requester::open_owned(first, layout()).unwrap();
     let seq = requester.send(&[1]).unwrap();
@@ -245,11 +249,11 @@ fn an_exchange_has_one_requester_in_its_life() {
 /// Each side's exchange is opened by the other side's end only.
 #[test]
 fn an_exchange_is_opened_only_by_the_end_it_was_made_for() {
-    let requester = Requester::create(layout()).unwrap();
-    let responder = Responder::create(layout()).unwrap();
+    let (_requester, for_responder) = Requester::create(layout()).unwrap();
+    let (_responder, for_requester) = Responder::create(layout()).unwrap();
     for refused in [
-        Requester::open_owned(requester.try_clone_to_owned().unwrap(), layout()).map(drop),
-        Responder::open_owned(responder.try_clone_to_owned().unwrap(), layout()).map(drop),
+        Requester::open_owned(for_responder.into(), layout()).map(drop),
+        Responder::open_owned(for_requester.into(), layout()).map(drop),
     ] {
         assert!(
             matches!(
@@ -275,24 +279,6 @@ fn a_restart_of_a_childs_requester_does_nothing() {
     responder.reply(request.seq, &[2]).unwrap();
     assert_eq!(requester.recv_timeout(seq, GUARD, &mut buf), Ok(1));
     assert_eq!(requester.send(&[3]).unwrap().get(), seq.get() + 1);
-}
-
-#[test]
-fn an_end_with_no_child_end_cannot_be_shared() {
-    let [in_process, parent_asks, child_asks] = pairs(layout());
-    let mut command = std::process::Command::new("unused");
-    for refused in [
-        in_process.1.try_clone_to_owned().map(drop),
-        in_process.2.try_clone_to_owned().map(drop),
-        in_process.1.share_with(&mut command).map(drop),
-        in_process.2.share_with(&mut command).map(drop),
-        parent_asks.2.try_clone_to_owned().map(drop),
-        parent_asks.2.share_with(&mut command).map(drop),
-        child_asks.1.try_clone_to_owned().map(drop),
-        child_asks.1.share_with(&mut command).map(drop),
-    ] {
-        assert!(matches!(refused, Err(ShareError::NotShareable)), "{refused:?}");
-    }
 }
 
 #[test]
@@ -324,29 +310,25 @@ fn a_deadline_of_now_never_waits_and_a_past_one_the_same() {
     }
 }
 
-/// Unix: a descriptor number inherited by a child is the same number here, so the handles for a
-/// child that has already exited open the exchange in this process too.
+/// The exchange as a child inherits it, opened in this process: a duplicate of the region's
+/// descriptor with close-on-exec clear, which the open takes.
 #[cfg(unix)]
-fn handles_of(requester: &Requester) -> Handles {
-    let mut command = Command::new("true");
-    let share = requester.share_with(&mut command).unwrap();
-    let mut child = command.spawn().unwrap();
-    let handles = share.handles(&child).unwrap();
-    child.wait().unwrap();
-    handles
+fn handles_of(peer: &PeerHandles) -> Handles {
+    let region = peer.try_clone_to_owned().unwrap().remove(0);
+    fcntl_setfd(&region, FdFlags::empty()).unwrap();
+    format!("{}:-:-", region.into_raw_fd()).parse().unwrap()
 }
 
 #[cfg(unix)]
-fn open_in_this_process(requester: &Requester, layout: Layout) -> Result<Responder, OpenError> {
-    let text = handles_of(requester).to_string();
-    Responder::open(text.parse::<Handles>().unwrap(), layout)
+fn open_in_this_process(peer: &PeerHandles, layout: Layout) -> Result<Responder, OpenError> {
+    Responder::open(handles_of(peer), layout)
 }
 
 #[cfg(unix)]
 #[test]
 fn a_responder_opens_what_the_requester_shared_and_refuses_another_layout() {
-    let mut requester = Requester::create(layout()).unwrap();
-    let mut responder = open_in_this_process(&requester, layout()).unwrap();
+    let (mut requester, peer) = Requester::create(layout()).unwrap();
+    let mut responder = open_in_this_process(&peer, layout()).unwrap();
     let seq = requester.send(b"ping").unwrap();
     let mut buf = [0; 32];
     let request = responder.recv_timeout(GUARD, &mut buf).unwrap();
@@ -360,7 +342,7 @@ fn a_responder_opens_what_the_requester_shared_and_refuses_another_layout() {
         Layout::new(33, 32, 8).unwrap(),
         Layout::new(32, 64, 8).unwrap(),
     ] {
-        let refused = open_in_this_process(&requester, other).unwrap_err();
+        let refused = open_in_this_process(&peer, other).unwrap_err();
         assert!(
             matches!(
                 refused,
@@ -374,15 +356,15 @@ fn a_responder_opens_what_the_requester_shared_and_refuses_another_layout() {
 #[cfg(unix)]
 #[test]
 fn a_restart_supersedes_the_old_responder_and_the_new_one_starts_at_one() {
-    let mut requester = Requester::create(layout()).unwrap();
-    let mut old = open_in_this_process(&requester, layout()).unwrap();
+    let (mut requester, peer) = Requester::create(layout()).unwrap();
+    let mut old = open_in_this_process(&peer, layout()).unwrap();
     let first = requester.send(&[1]).unwrap();
     let mut buf = [0; 32];
     let taken = old.recv_timeout(GUARD, &mut buf).unwrap();
     assert_eq!(taken.seq, first);
 
     requester.restart();
-    let mut new = open_in_this_process(&requester, layout()).unwrap();
+    let mut new = open_in_this_process(&peer, layout()).unwrap();
     assert_eq!(old.reply(taken.seq, &[99]), Err(ReplyError::Superseded));
     assert_eq!(
         old.try_recv(&mut buf).map(|r| r.seq),
@@ -405,8 +387,12 @@ fn a_restart_supersedes_the_old_responder_and_the_new_one_starts_at_one() {
 #[cfg(unix)]
 #[test]
 fn handles_read_back_from_their_text() {
-    let requester = Requester::create(layout()).unwrap();
-    let handles = handles_of(&requester);
+    let (_requester, peer) = Requester::create(layout()).unwrap();
+    let mut command = Command::new("true");
+    let share = peer.share_with(&mut command).unwrap();
+    let mut child = command.spawn().unwrap();
+    let handles = share.handles(&child).unwrap();
+    child.wait().unwrap();
     let text = handles.to_string();
     assert_eq!(text.split(':').count(), 3);
     assert_eq!(text.parse::<Handles>().unwrap().to_string(), text);
@@ -419,8 +405,8 @@ fn handles_read_back_from_their_text() {
 #[test]
 fn an_exchange_opens_from_owned_handles_only_whole_and_of_its_layout() {
     let layout = Layout::new(8, 8, 2).unwrap();
-    let mut requester = Requester::create(layout).unwrap();
-    let owned = || requester.try_clone_to_owned().unwrap();
+    let (mut requester, peer) = Requester::create(layout).unwrap();
+    let owned = || peer.try_clone_to_owned().unwrap();
     assert!(matches!(
         Responder::open_owned(Vec::new(), layout),
         Err(OpenError::Handles { found: 0 })
@@ -443,10 +429,4 @@ fn an_exchange_opens_from_owned_handles_only_whole_and_of_its_layout() {
     responder.reply(request.seq, &[6]).unwrap();
     assert_eq!(requester.recv_timeout(seq, GUARD, &mut buf), Ok(1));
     assert_eq!(buf[0], 6);
-
-    let (in_process, _responder) = channel(layout).unwrap();
-    assert!(matches!(
-        in_process.try_clone_to_owned(),
-        Err(ShareError::NotShareable)
-    ));
 }
