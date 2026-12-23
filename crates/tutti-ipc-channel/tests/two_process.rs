@@ -216,7 +216,15 @@ fn child(role: &str) {
             println!("ready");
             let result = receiver.recv(&mut message);
             assert!(matches!(result, Err(RecvError::Disconnected)), "{result:?}");
-            send_is_disconnected(sender.send(b"anyone?"));
+            // The parent's two pipes close one after the other as it exits, so the first sends may still be taken. If its
+            // end never closed, a send would block on the full pipe, and the test would say the orphan hangs.
+            let result = loop {
+                let result = sender.send(b"anyone?");
+                if result.is_err() {
+                    break result;
+                }
+            };
+            send_is_disconnected(result);
             println!("ok");
         }
         "spawns" => {

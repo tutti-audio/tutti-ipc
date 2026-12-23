@@ -17,7 +17,8 @@
 //!
 //! - **The peer gone** is `Disconnected`, for `send` and for `recv`: the process exited or was
 //!   killed, or dropped its receiver (ends the peer's `send`) or its sender (ends the peer's
-//!   `recv`, after what was sent). No `SIGPIPE` is raised.
+//!   `recv`, after what was sent). No `SIGPIPE` is raised. The two directions of a process that
+//!   exits end one after the other, and a message sent just before may be taken and never read.
 //! - **Longest message.** Each receiver is made with the longest message it takes. A longer one is
 //!   refused by name ([`RecvError::TooLong`]) without a buffer for it: it is read away, its
 //!   handles closed, and the channel goes on with the next message.
