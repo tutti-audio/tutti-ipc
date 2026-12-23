@@ -17,7 +17,8 @@
 //! - `a_consumed_notification_publishes_what_came_before_it`: `Release` weakened to `Relaxed` in `notify`'s
 //!   swap; `Acquire` weakened to `Relaxed` in `take` (a notification found on the way in or after a
 //!   sleep), in the swap after a failed announcement, or in the swap after a failed withdrawal: the
-//!   waiter returns `Woken` and reads the old payload.
+//!   waiter returns `Woken` and reads the old payload. So does a spin that returns `Woken` on its
+//!   `Relaxed` load without `take`.
 //! - `a_notification_is_delivered_exactly_once`: a withdrawal that is a plain `store(IDLE)` instead of a
 //!   compare-exchange (a notification that landed first is swallowed: neither wait returns `Woken`), and a
 //!   `take` that does not clear the word (the notification wakes twice).
@@ -28,6 +29,9 @@
 //!   `Notifier::try_clone` gives. A wait that consumes the later notification but misses what the
 //!   earlier notifier wrote (a `swap` in `notify` that is not a read-modify-write, or is weakened
 //!   from `Release`) ends with the waiter asleep for good: deadlock, or a stale read.
+//!
+//! The models run with no spin, one turn and two, so a notification can land before, during and
+//! after it.
 
 use std::time::Duration;
 
@@ -75,6 +79,19 @@ impl Park for Spurious {
     fn unpark(&self, _word: &AtomicU32) {}
 }
 
+/// A spin of `turns` looks at the word, where a real one is measured by the clock.
+fn spins(turns: u32) -> impl FnMut() -> bool {
+    let mut left = turns;
+    move || {
+        let more = left > 0;
+        left = left.saturating_sub(1);
+        more
+    }
+}
+
+/// The spins each model with a waiter that can lose a race runs with: none, one and two turns.
+const SPINS: [u32; 3] = [0, 1, 2];
+
 /// A clock that allows `parks` sleeps and then reports the deadline passed.
 fn allow(parks: u32) -> impl FnMut() -> Option<Duration> {
     let mut left = parks;
@@ -90,88 +107,101 @@ fn allow(parks: u32) -> impl FnMut() -> Option<Duration> {
 
 #[test]
 fn a_notification_wakes_a_parked_waiter() {
-    loom::model(|| {
-        let shared = Arc::new((Blocking::new(), AtomicU32::new(IDLE)));
-        let notifier = {
-            let shared = shared.clone();
-            thread::spawn(move || notify(&shared.0, &shared.1))
-        };
-        // Never out of time: the only way out is the notification, so a lost wake is a deadlock.
-        let waited = wait(&shared.0, &shared.1, || Some(Duration::from_secs(1)));
-        assert_eq!(waited, Waited::Woken);
-        notifier.join().unwrap();
-        assert_eq!(shared.1.load(Ordering::Relaxed), IDLE);
-    });
+    for turns in SPINS {
+        loom::model(move || {
+            let shared = Arc::new((Blocking::new(), AtomicU32::new(IDLE)));
+            let notifier = {
+                let shared = shared.clone();
+                thread::spawn(move || notify(&shared.0, &shared.1))
+            };
+            // Never out of time: the only way out is the notification, so a lost wake is a deadlock.
+            let waited = wait(
+                &shared.0,
+                &shared.1,
+                || Some(Duration::from_secs(1)),
+                spins(turns),
+            );
+            assert_eq!(waited, Waited::Woken);
+            notifier.join().unwrap();
+            assert_eq!(shared.1.load(Ordering::Relaxed), IDLE);
+        });
+    }
 }
 
 #[test]
 fn a_consumed_notification_publishes_what_came_before_it() {
-    loom::model(|| {
-        let shared = Arc::new((AtomicU32::new(IDLE), AtomicU32::new(0)));
-        let notifier = {
-            let shared = shared.clone();
-            thread::spawn(move || {
-                shared.1.store(42, Ordering::Relaxed);
-                notify(&Spurious, &shared.0);
-            })
-        };
-        if wait(&Spurious, &shared.0, allow(2)) == Waited::Woken {
-            assert_eq!(shared.1.load(Ordering::Relaxed), 42);
-        }
-        notifier.join().unwrap();
-    });
+    for turns in SPINS {
+        loom::model(move || {
+            let shared = Arc::new((AtomicU32::new(IDLE), AtomicU32::new(0)));
+            let notifier = {
+                let shared = shared.clone();
+                thread::spawn(move || {
+                    shared.1.store(42, Ordering::Relaxed);
+                    notify(&Spurious, &shared.0);
+                })
+            };
+            if wait(&Spurious, &shared.0, allow(3), spins(turns)) == Waited::Woken {
+                assert_eq!(shared.1.load(Ordering::Relaxed), 42);
+            }
+            notifier.join().unwrap();
+        });
+    }
 }
 
 #[test]
 fn a_notification_is_delivered_exactly_once() {
-    loom::model(|| {
-        let word = Arc::new(AtomicU32::new(IDLE));
-        let notifier = {
-            let word = word.clone();
-            thread::spawn(move || notify(&Spurious, &word))
-        };
-        let first = wait(&Spurious, &word, allow(1));
-        notifier.join().unwrap();
-        // The notification has happened. If the first wait missed it, this one gets it; if the first
-        // wait took it, this one finds nothing.
-        let second = wait(&Spurious, &word, || None);
-        let expected = if first == Waited::Woken {
-            (Waited::Woken, Waited::TimedOut)
-        } else {
-            (Waited::TimedOut, Waited::Woken)
-        };
-        assert_eq!((first, second), expected);
-        assert_eq!(word.load(Ordering::Relaxed), IDLE);
-    });
+    for turns in SPINS {
+        loom::model(move || {
+            let word = Arc::new(AtomicU32::new(IDLE));
+            let notifier = {
+                let word = word.clone();
+                thread::spawn(move || notify(&Spurious, &word))
+            };
+            let first = wait(&Spurious, &word, allow(2), spins(turns));
+            notifier.join().unwrap();
+            // The notification has happened. If the first wait missed it, this one gets it; if the first
+            // wait took it, this one finds nothing.
+            let second = wait(&Spurious, &word, || None, spins(0));
+            let expected = if first == Waited::Woken {
+                (Waited::Woken, Waited::TimedOut)
+            } else {
+                (Waited::TimedOut, Waited::Woken)
+            };
+            assert_eq!((first, second), expected);
+            assert_eq!(word.load(Ordering::Relaxed), IDLE);
+        });
+    }
 }
 
 #[test]
 fn notifications_are_never_lost_and_never_invented() {
-    loom::model(|| {
-        let word = Arc::new(AtomicU32::new(IDLE));
-        let notifier = {
-            let word = word.clone();
-            thread::spawn(move || {
-                notify(&Spurious, &word);
-                notify(&Spurious, &word);
-            })
-        };
-        let mut wakes = 0;
-        if wait(&Spurious, &word, allow(1)) == Waited::Woken {
-            wakes += 1;
-        }
-        notifier.join().unwrap();
-        while wait(&Spurious, &word, || None) == Waited::Woken {
-            wakes += 1;
-        }
-        // Two notifications are one or two wakes (two if the first was taken before the second), never none
-        // and never more.
-        assert!(
-            (1..=2).contains(&wakes),
-            "{wakes} wakes for two notifications"
-        );
-        assert_eq!(word.load(Ordering::Relaxed), IDLE);
-    });
+    for turns in SPINS {
+        loom::model(move || {
+            let word = Arc::new(AtomicU32::new(IDLE));
+            let notifier = {
+                let word = word.clone();
+                thread::spawn(move || {
+                    notify(&Spurious, &word);
+                    notify(&Spurious, &word);
+                })
+            };
+            let mut wakes = 0;
+            if wait(&Spurious, &word, allow(2), spins(turns)) == Waited::Woken {
+                wakes += 1;
+            }
+            notifier.join().unwrap();
+            while wait(&Spurious, &word, || None, spins(0)) == Waited::Woken {
+                wakes += 1;
+            }
+            // Two notifications are one or two wakes (two if the first was taken before the second), never none
+            // and never more.
+            assert!(
+                (1..=2).contains(&wakes),
+                "{wakes} wakes for two notifications"
+            );
+            assert_eq!(word.load(Ordering::Relaxed), IDLE);
+        });
+    }
 }
 
 #[test]
@@ -195,7 +225,12 @@ fn two_notifiers_reach_the_one_waiter() {
             .iter()
             .any(|flag| flag.load(Ordering::Relaxed) == 0)
         {
-            let waited = wait(&shared.0, &shared.1, || Some(Duration::from_secs(1)));
+            let waited = wait(
+                &shared.0,
+                &shared.1,
+                || Some(Duration::from_secs(1)),
+                spins(1),
+            );
             assert_eq!(waited, Waited::Woken);
         }
         for notifier in notifiers {

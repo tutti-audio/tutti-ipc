@@ -137,6 +137,11 @@ impl<M: Mem, N: Notify, L: Listen> Requester<M, N, L> {
             || self.disconnected.load(Ordering::Acquire) >= self.generation
     }
 
+    /// The listener replies are waited on, for its settings.
+    pub(crate) fn reply_listen_mut(&mut self) -> &mut L {
+        &mut self.reply_listen
+    }
+
     pub(crate) fn counts(&self) -> RequesterCounts {
         self.counts
     }

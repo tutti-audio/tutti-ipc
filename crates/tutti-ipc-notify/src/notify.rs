@@ -50,6 +50,7 @@ pub fn channel(word: SharedU32) -> Result<(Notifier, Listener), CreateError> {
         Listener {
             word,
             os: for_listener.waiting(),
+            spin: Duration::ZERO,
         },
     ))
 }
@@ -147,7 +148,7 @@ impl Notifier {
 /// does or time runs out.
 ///
 /// A wait takes the notification if there is one and returns at once; otherwise it sleeps in the
-/// system's own primitive. A deadline already past makes no system call. A wait never allocates and
+/// system's own primitive, after spinning if [`set_spin`](Listener::set_spin) asks for it. A deadline already past makes no system call. A wait never allocates and
 /// never takes a lock. Use one listener per word.
 ///
 /// Nothing reports a dead peer: a wait on a killed peer's notifier ends at its deadline, and
@@ -184,6 +185,8 @@ impl Notifier {
 pub struct Listener {
     word: SharedU32,
     os: Os,
+    /// How long a wait watches the word before it sleeps.
+    spin: Duration,
 }
 
 impl Listener {
@@ -198,6 +201,7 @@ impl Listener {
         Ok(Listener {
             word,
             os: Os::open(handle)?.waiting(),
+            spin: Duration::ZERO,
         })
     }
 
@@ -212,6 +216,7 @@ impl Listener {
         Ok(Listener {
             word,
             os: Os::open_owned(handle)?.waiting(),
+            spin: Duration::ZERO,
         })
     }
 
@@ -247,12 +252,34 @@ impl Listener {
         Ok(self.os.share()?)
     }
 
+    /// Sets how long a wait that finds no notification spins before it sleeps. The default is
+    /// zero: it sleeps at once.
+    ///
+    /// A spinning wait watches the word and returns as soon as the notification lands, without the
+    /// system calls of a sleep and a wake and without the delay of waking a sleeping thread. In
+    /// exchange it keeps a core busy for up to `dur` in every wait that has to wait, whether or not
+    /// a notification comes. It is for a reply expected within microseconds; after `dur` the wait
+    /// sleeps as usual. It never spins past a wait's deadline.
+    ///
+    /// Take care on a thread with a real-time priority. While it spins, no thread of lower priority
+    /// runs on its core, and if the notifying thread is one of them on the same core, the
+    /// notification cannot come until the spin ends: every such wait then costs the whole of
+    /// `dur`. Keep `dur` short, or zero, unless the two sides run on different cores.
+    pub fn set_spin(&mut self, dur: Duration) {
+        self.spin = dur;
+    }
+
     /// Waits for a notification with no deadline, as
     /// [`Condvar::wait`](std::sync::Condvar::wait) does, but never returns spuriously. A
     /// notification consumed here is visible with everything the notifier wrote before it.
     pub fn wait(&self) {
         // The clock closure never reports the end, so this returns only by a notification.
-        let _ = protocol::wait(&self.os, &self.word, || Some(Duration::from_secs(1 << 20)));
+        let _ = protocol::wait(
+            &self.os,
+            &self.word,
+            || Some(Duration::from_secs(1 << 20)),
+            self.spinner(None),
+        );
     }
 
     /// Waits for a notification for at most `dur`, as
@@ -274,12 +301,37 @@ impl Listener {
     /// Waits for a notification until `deadline`. A deadline already past takes a notification if
     /// there is one and returns at once, with no system call: it is the non-blocking form.
     pub fn wait_deadline(&self, deadline: Instant) -> WaitTimeoutResult {
-        protocol::wait(&self.os, &self.word, || {
+        let remaining = || {
             deadline
                 .checked_duration_since(Instant::now())
                 .filter(|left| !left.is_zero())
-        })
+        };
+        protocol::wait(
+            &self.os,
+            &self.word,
+            remaining,
+            self.spinner(Some(deadline)),
+        )
         .into()
+    }
+
+    /// Whether a wait goes on spinning: `true` until `spin` has passed since the first call, or
+    /// until `deadline` if that is sooner. With a `spin` of zero it reads no clock.
+    fn spinner(&self, deadline: Option<Instant>) -> impl FnMut() -> bool {
+        let spin = self.spin;
+        let mut end = None;
+        move || {
+            if spin.is_zero() {
+                return false;
+            }
+            let now = Instant::now();
+            // A spin too long to be an instant ends at the deadline, or not at all.
+            let end = *end.get_or_insert_with(|| match (now.checked_add(spin), deadline) {
+                (Some(end), Some(deadline)) => Some(end.min(deadline)),
+                (end, deadline) => end.or(deadline),
+            });
+            end.is_none_or(|end| now < end)
+        }
     }
 }
 
@@ -313,6 +365,30 @@ mod tests {
         let thread = std::thread::spawn(move || notifier.notify());
         listener.wait();
         thread.join().unwrap();
+    }
+
+    /// However long the spin, a wait ends at its deadline, and one already past does not spin.
+    #[test]
+    fn a_spin_ends_at_the_deadline() {
+        let format = Format {
+            magic: *b"notifier",
+            version: 1,
+            layout: 0,
+        };
+        let (region, _) = Region::create(64, &format).unwrap();
+        let (_notifier, mut listener) = channel(region.atomic_u32(0).unwrap()).unwrap();
+        // A hang guard: a spin that ignores the deadline outlasts it.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(600));
+            std::process::exit(2);
+        });
+        assert!(!listener.spinner(None)(), "the default is no spin");
+        for spin in [Duration::from_secs(3600), Duration::MAX] {
+            listener.set_spin(spin);
+            assert!(listener.spinner(None)());
+            assert!(!listener.spinner(Some(Instant::now()))());
+            assert!(listener.wait_timeout(Duration::from_millis(1)).timed_out());
+        }
     }
 
     /// A second notifier, and ends rebuilt from owned handles, all reach the one listener.

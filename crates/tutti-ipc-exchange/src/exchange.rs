@@ -471,6 +471,16 @@ impl Requester {
         })
     }
 
+    /// Sets how long a wait for a reply spins before it sleeps: [`Listener::set_spin`], which says
+    /// what it costs and when it is dangerous. The default is zero: it sleeps at once.
+    ///
+    /// Use it when the reply is expected within microseconds of the request. It applies to every
+    /// `recv` method that waits; a [`try_recv`](Requester::try_recv) or a deadline already past
+    /// never spins, and no wait spins past its deadline. It changes nothing the responder does.
+    pub fn set_spin(&mut self, dur: Duration) {
+        self.core.reply_listen_mut().set_spin(dur);
+    }
+
     /// Returns a handle with which another thread ends this requester's waits: see
     /// [`DisconnectHandle`].
     #[must_use]
