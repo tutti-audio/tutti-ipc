@@ -1,0 +1,27 @@
+[package]
+name = "tutti-ipc-workgroup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "macOS audio workgroups across processes: a child's threads join the workgroup of its parent's audio device"
+license.workspace = true
+repository.workspace = true
+exclude.workspace = true
+keywords = ["macos", "audio", "workgroup", "ipc", "real-time"]
+readme = "README.md"
+categories = ["os::macos-apis", "concurrency"]
+
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+targets = []
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.7"
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
+
+[[test]]
+name = "two_process"
+harness = false

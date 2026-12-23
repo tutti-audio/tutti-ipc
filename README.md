@@ -6,9 +6,9 @@
 
 Shared memory between a parent and a child process, a notification that wakes the other side, and a
 request and reply with a deadline built on both, and a channel of ordered messages for everything
-that may block. Linux, macOS 15 and later, and Windows. The crates know nothing about plugins or
-audio; the first three are meant for code that must not wait longer than a deadline, such as an
-audio callback talking to another process.
+that may block. Linux, macOS 15 and later, and Windows. The crates know nothing about plugins, and
+all but the macOS workgroup one nothing about audio; the first three are meant for code that must
+not wait longer than a deadline, such as an audio callback talking to another process.
 
 | Crate | What it is |
 |---|---|
@@ -16,6 +16,7 @@ audio callback talking to another process.
 | [`tutti-ipc-notify`](crates/tutti-ipc-notify) | `Notifier` and `Listener`: `notify` and `wait`/`wait_timeout`/`wait_deadline` on a word of a region (futex, `os_sync_wait_on_address`, an event). A flag, not a queue, like `tutti-rt-notify`: two notifications before a wait are one wake. No allocation, no lock. |
 | [`tutti-ipc-exchange`](crates/tutti-ipc-exchange) | `Requester` and `Responder`: `send`, `try_recv`, `recv`, `recv_timeout`, `recv_deadline`, either process asking, over a ring of slots with wrapping sequence numbers, late replies counted, a responder that moved on answered at once, and a restart epoch. |
 | [`tutti-ipc-channel`](crates/tutti-ipc-channel) | `channel` and `open`: ordered messages both ways between a parent and its child, blocking `send` and `recv`, a longest message set by the receiver, handles from parent to child (two socket pairs with `SCM_RIGHTS`; two named pipes with `DuplicateHandle`). |
+| [`tutti-ipc-workgroup`](crates/tutti-ipc-workgroup) | `Workgroup` (macOS only): a child's threads join the workgroup of its parent's audio device, so that macOS schedules them with the device's own thread. |
 
 ```rust
 use std::time::Duration;
