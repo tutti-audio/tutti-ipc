@@ -180,7 +180,7 @@ impl Notify for ModelChannel {
 }
 
 impl Listen for ModelChannel {
-    fn wait(&self, _deadline: Option<Instant>) -> Wake {
+    fn wait(&mut self, _deadline: Option<Instant>) -> Wake {
         if self.0.notified.swap(0, Ordering::Relaxed) == 1 {
             return Wake::Notified;
         }
@@ -380,7 +380,7 @@ impl Notify for Level {
 }
 
 impl Listen for Level {
-    fn wait(&self, _deadline: Option<Instant>) -> Wake {
+    fn wait(&mut self, _deadline: Option<Instant>) -> Wake {
         let mut notified = self.0.0.lock().unwrap();
         while !*notified {
             notified = self.0.1.wait(notified).unwrap();

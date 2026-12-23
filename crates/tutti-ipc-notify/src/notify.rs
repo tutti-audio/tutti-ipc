@@ -152,6 +152,18 @@ impl Notifier {
 /// deadline already past makes no system call. A wait never allocates and never takes a lock. Use
 /// one listener per word.
 ///
+/// The waits take `&mut self`: the word tells one sleeper apart from none, so one thread waits at a
+/// time, and a listener shared between threads cannot be waited on.
+///
+/// ```compile_fail,E0596
+/// fn wait_from_two_threads(listener: &tutti_ipc_notify::Listener) {
+///     std::thread::scope(|scope| {
+///         scope.spawn(|| listener.wait());
+///         scope.spawn(|| listener.wait());
+///     });
+/// }
+/// ```
+///
 /// Nothing reports a dead peer: a wait on a killed peer's notifier ends at its deadline, and
 /// [`wait`](Listener::wait), which has none, ends only when another notifier of the word notifies
 /// (one from [`try_notifier`](Listener::try_notifier), for a thread that sees the peer die).
@@ -175,7 +187,7 @@ impl Notifier {
 /// use tutti_ipc_shm::{Format, Region};
 ///
 /// let (region, _) = Region::create(64, &Format { magic: *b"notifier", version: 1, layout: 0 })?;
-/// let (notifier, listener) = channel(region.atomic_u32(0)?)?;
+/// let (notifier, mut listener) = channel(region.atomic_u32(0)?)?;
 /// notifier.notify();
 /// notifier.notify();
 /// assert!(!listener.wait_timeout(Duration::ZERO).timed_out(), "the notifications are one wake");
@@ -273,7 +285,7 @@ impl Listener {
     /// Waits for a notification with no deadline, as
     /// [`Condvar::wait`](std::sync::Condvar::wait) does, but never returns spuriously. A
     /// notification consumed here is visible with everything the notifier wrote before it.
-    pub fn wait(&self) {
+    pub fn wait(&mut self) {
         // The clock closure never reports the end, so this returns only by a notification.
         let _ = protocol::wait(
             &self.os,
@@ -288,7 +300,7 @@ impl Listener {
     /// here is visible with everything the notifier wrote before it.
     ///
     /// A `dur` of zero takes a notification if there is one and returns at once, with no system call.
-    pub fn wait_timeout(&self, dur: Duration) -> WaitTimeoutResult {
+    pub fn wait_timeout(&mut self, dur: Duration) -> WaitTimeoutResult {
         match Instant::now().checked_add(dur) {
             Some(deadline) => self.wait_deadline(deadline),
             // A duration too long to be an instant ends only by a notification.
@@ -301,7 +313,7 @@ impl Listener {
 
     /// Waits for a notification until `deadline`. A deadline already past takes a notification if
     /// there is one and returns at once, with no system call: it is the non-blocking form.
-    pub fn wait_deadline(&self, deadline: Instant) -> WaitTimeoutResult {
+    pub fn wait_deadline(&mut self, deadline: Instant) -> WaitTimeoutResult {
         let remaining = || {
             deadline
                 .checked_duration_since(Instant::now())
@@ -351,7 +363,7 @@ mod tests {
             layout: 0,
         };
         let (region, _) = Region::create(64, &format).unwrap();
-        let (notifier, listener) = channel(region.atomic_u32(0).unwrap()).unwrap();
+        let (notifier, mut listener) = channel(region.atomic_u32(0).unwrap()).unwrap();
         // A hang guard: a wait that never ends fails the run.
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(600));
@@ -405,7 +417,8 @@ mod tests {
         let (notifier, listener) = channel(word()).unwrap();
         let clone = notifier.try_clone().unwrap();
         let owned = Notifier::open_owned(word(), notifier.try_clone_to_owned().unwrap()).unwrap();
-        let waiter = Listener::open_owned(word(), listener.try_clone_to_owned().unwrap()).unwrap();
+        let mut waiter =
+            Listener::open_owned(word(), listener.try_clone_to_owned().unwrap()).unwrap();
         let own = listener.try_notifier().unwrap();
         for notifier in [clone, owned, own] {
             // On another thread and against a wait that may have begun: a real wake.

@@ -23,7 +23,7 @@
 //! use tutti_ipc_shm::{Format, Region};
 //!
 //! let (region, _) = Region::create(64, &Format { magic: *b"notifier", version: 1, layout: 0 })?;
-//! let (notifier, listener) = channel(region.atomic_u32(0)?)?;
+//! let (notifier, mut listener) = channel(region.atomic_u32(0)?)?;
 //! let thread = std::thread::spawn(move || notifier.notify());
 //! let notified = !listener.wait_deadline(Instant::now() + Duration::from_secs(30)).timed_out();
 //! thread.join().unwrap();

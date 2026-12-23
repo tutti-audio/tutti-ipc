@@ -114,7 +114,7 @@ fn deadline() -> Instant {
 
 fn child(args: &[String]) -> i32 {
     guard(120);
-    let ends = open_here();
+    let mut ends = open_here();
     match args[2].as_str() {
         // Wait for A, add one to the counter, notify B: the reply to every request.
         "echo" => {
@@ -147,7 +147,7 @@ fn child(args: &[String]) -> i32 {
 // ---- the tests ----
 
 fn a_round_trip_per_block_across_processes() {
-    let pair = pair();
+    let mut pair = pair();
     let mut child = spawn_child(&pair, "echo");
     let counter = pair.region.atomic_u64(COUNTER).unwrap();
     for round in 1..=ROUNDS {
@@ -174,7 +174,7 @@ fn notifications_made_before_the_wait_are_one_wake() {
 }
 
 fn a_killed_child_does_not_hang_the_parent() {
-    let pair = pair();
+    let mut pair = pair();
     let mut child = spawn_child(&pair, "wait-forever");
     assert!(
         !pair.from_child.wait_deadline(deadline()).timed_out(),
@@ -193,7 +193,7 @@ fn a_killed_child_does_not_hang_the_parent() {
 /// Unix only: it opens the notifier in this process, with no handle to give.
 #[cfg(unix)]
 fn a_notification_through_another_mapping_wakes_a_parked_waiter() {
-    let pair = pair();
+    let mut pair = pair();
     let other = Region::open_owned(pair.memory.try_clone_to_owned().unwrap(), &FORMAT).unwrap();
     let notifier = Notifier::open(other.atomic_u32(WORD_A).unwrap(), None).unwrap();
     let word = pair.region.atomic_u32(WORD_A).unwrap();

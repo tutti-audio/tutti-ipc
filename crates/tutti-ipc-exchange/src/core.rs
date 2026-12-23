@@ -683,7 +683,7 @@ mod tests {
     }
 
     impl Listen for Silent {
-        fn wait(&self, _deadline: Option<Instant>) -> Wake {
+        fn wait(&mut self, _deadline: Option<Instant>) -> Wake {
             Wake::TimedOut
         }
     }
@@ -1068,7 +1068,11 @@ mod tests {
             let taken = old.try_recv(&mut buf).unwrap();
             requester.restart();
             let second = requester.send(&[2]).unwrap();
-            assert_eq!(second.get(), first.get(), "numbers start again in the new epoch");
+            assert_eq!(
+                second.get(),
+                first.get(),
+                "numbers start again in the new epoch"
+            );
             // The old responder is refused when it looks...
             assert_eq!(old.reply(taken.seq, &[99]), Err(ReplyError::Superseded));
             assert_eq!(old.try_recv(&mut buf), Err(Idle::Disconnected));
@@ -1311,7 +1315,7 @@ mod tests {
     struct Chatty(Arc<std::sync::atomic::AtomicUsize>);
 
     impl Listen for Chatty {
-        fn wait(&self, _deadline: Option<Instant>) -> Wake {
+        fn wait(&mut self, _deadline: Option<Instant>) -> Wake {
             assert!(self.0.fetch_add(1, Ordering::Relaxed) < 1000, "never ends");
             Wake::Notified
         }

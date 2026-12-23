@@ -131,7 +131,7 @@ impl Notify for Arc<Notifier> {
 }
 
 impl Listen for Listener {
-    fn wait(&self, deadline: Option<std::time::Instant>) -> Wake {
+    fn wait(&mut self, deadline: Option<std::time::Instant>) -> Wake {
         match deadline {
             Some(deadline) if self.wait_deadline(deadline).timed_out() => Wake::TimedOut,
             Some(_) => Wake::Notified,
