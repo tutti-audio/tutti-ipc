@@ -19,18 +19,21 @@ const VERSION_AT: usize = 8;
 const LAYOUT_AT: usize = 16;
 const LEN_AT: usize = 24;
 
-/// What both sides expect of a region's header.
+/// The label of a region, which both sides must agree on.
 ///
-/// The creator writes it, the opener compares it: a region made by other code, by another
-/// version of this code, or laid out differently is refused before any byte of it is used.
+/// The creator writes it at the start of the memory, and whoever opens the region compares it with
+/// its own. So memory made by other code, by another version of this code, or arranged differently
+/// is refused before any byte of your data is used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
     /// Eight bytes that name what the region is for.
     pub magic: [u8; 8],
-    /// The layout's version: bump it when the bytes inside the region change meaning.
+    /// The version of your layout. Raise it when the bytes in the region change meaning.
     pub version: u32,
-    /// The caller's fingerprint of what lives in the region (a hash or a packed set of the
-    /// sizes it was laid out with): two sides that laid it out differently differ here.
+    /// A number that describes what you put in the region.
+    ///
+    /// It may be a hash, or the sizes the data was arranged with, packed into one number. Two
+    /// programs that arranged the data differently then differ here.
     pub layout: u64,
 }
 
@@ -40,45 +43,21 @@ struct Inner {
     len: usize,
 }
 
-/// A fixed-size memory region shared between processes: the mapping, and no handle.
+/// A block of memory that two processes can both read and write.
 ///
-/// [`create`](Region::create) returns the region and, apart from it, the [`RegionHandle`] that
-/// another process is given. A parent shares the handle with a child it spawns
-/// ([`RegionHandle::share_with`]) and the child [`open`](Region::open)s it from the [`Handle`]
-/// number it was sent. The region is anonymous: no name in the file system or the object namespace
-/// reaches it, only a handle.
+/// [`create`](Region::create) returns the region together with a [`RegionHandle`]. The handle is
+/// what you give to the other process, which opens its own `Region` from it. The memory has no
+/// name, so only a handle reaches it.
 ///
-/// A mapped region keeps no file descriptor or `HANDLE` open: the memory lives for as long as some
-/// process maps it or holds a handle to it. So a process with many regions runs out of address
-/// space long before it runs out of descriptors.
+/// Offsets count from the start of your data; the header in front of it cannot be reached. The data
+/// is zeroed at creation and starts at an address that is a multiple of 64.
 ///
-/// Both processes map the whole region. A byte of it can be written by the other process at any
-/// moment, so the region offers no `&[u8]` and no `&mut [u8]`: it offers atomic cells
-/// ([`atomic_u32`](Region::atomic_u32), [`atomic_u64`](Region::atomic_u64)) and copies
-/// ([`read`](Region::read), [`write`](Region::write)) made with relaxed atomic loads and stores of
-/// whole 8-byte words,
-/// which a racing write can tear but never makes undefined. A protocol over the cells (a sequence
-/// number checked before and after a copy, say) says which copies to trust.
+/// A clone refers to the same memory. The memory stays mapped until the last clone, and the last
+/// number taken from it, are dropped.
 ///
-/// [`create`](Region::create) and the `open` methods fault in every page of the mapping before
-/// they return, so a later first access to a part of the region takes no page fault. This makes
-/// the whole region resident in memory at once. The pages are not locked: a system short of memory
-/// may still page them out.
+/// # Examples
 ///
-/// Offsets count from the start of the payload; the header is not addressable. The payload is
-/// 64-byte aligned and zeroed at creation. A clone shares the mapping, which lasts until the
-/// last clone and the last cell taken from it are dropped.
-///
-/// # Platform
-///
-/// - Linux: a `memfd` sealed against shrinking and growing, so no peer can turn an access into
-///   `SIGBUS`; [`open`](Region::open) refuses an unsealed one.
-/// - macOS 15 and later: a POSIX shared memory object that is unlinked as it is created and
-///   sized once. It cannot be sealed. Whether a peer can truncate it afterwards is answered by
-///   the `macos_truncate` test in this crate: a second `ftruncate` of a POSIX shared memory
-///   object is refused with `EINVAL`, so the size a peer sees cannot change.
-/// - Windows: an unnamed pagefile-backed section, which cannot shrink. Nothing is inherited at the
-///   spawn: [`Share::handle`] duplicates the handle into the one child it is for.
+/// Write on one side and read on the other. Both are in one process here:
 ///
 /// ```
 /// use tutti_ipc_shm::{Format, Region};
@@ -94,44 +73,105 @@ struct Inner {
 /// assert_eq!(u64::from_ne_bytes(bytes), 7);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+///
+/// # Reading what another process writes
+///
+/// The other process may write at any moment, so there is no `&[u8]` or `&mut [u8]` to the
+/// contents. [`atomic_u32`](Region::atomic_u32) and [`atomic_u64`](Region::atomic_u64) give numbers
+/// both sides can use safely. [`read`](Region::read) and [`write`](Region::write) copy bytes, in
+/// words of 8 bytes, with relaxed atomic operations.
+///
+/// A copy made while the other side writes can hold a mix of old and new words, but it is never
+/// undefined behavior. To know which copies to trust, check a counter before and after the copy, or
+/// use a similar rule of your own.
+///
+/// # Memory
+///
+/// [`create`](Region::create) and the `open` methods touch every page before they return, so a
+/// later first access takes no page fault. This puts the whole region in physical memory at once.
+/// The pages are not locked, so a system short of memory may still page them out.
+///
+/// A mapped region keeps no file descriptor or `HANDLE` open. The memory lives as long as some
+/// process maps it or holds a handle to it. A process with many regions runs out of address space
+/// long before it runs out of descriptors.
+///
+/// # Platform-specific behavior
+///
+/// * Linux: the memory is a `memfd` (`memfd_create`), sealed against shrinking and growing (`fcntl`
+///   with `F_ADD_SEALS`). No other process can then cause a `SIGBUS` by resizing it, and
+///   [`open`](Region::open) refuses an unsealed one. It is mapped with `mmap` and `MAP_POPULATE`.
+/// * macOS 15 and later: a POSIX shared memory object (`shm_open`), whose name is removed at once
+///   (`shm_unlink`) and whose size is set once (`ftruncate`). It cannot be sealed. A second
+///   `ftruncate` of such an object is refused with `EINVAL`, so the size another process sees
+///   cannot change.
+/// * Windows: an unnamed section backed by the page file (`CreateFileMappingW`), which cannot
+///   shrink. It is mapped with `MapViewOfFile`. A child inherits nothing when it is started:
+///   [`Share::handle`] duplicates the handle into the one child it is for.
+// The `macos_truncate` test checks what the docs say about `ftruncate` on macOS.
 #[derive(Clone)]
 pub struct Region {
     inner: Arc<Inner>,
 }
 
-/// The handle of a region's memory object, apart from any mapping: what another process is given.
+/// The handle of a region's memory, to give to another process.
 ///
-/// It is a file descriptor on Unix and the section's `HANDLE` on Windows, owned: dropping it
-/// closes it. The [`Region`]s already mapped, here or elsewhere, do not need it.
+/// It owns a file descriptor on Unix and a section `HANDLE` on Windows, and dropping it closes
+/// that. Regions that are already open, here or elsewhere, do not need it.
+///
+/// To send the handle itself to a process, convert it with `OwnedHandle::from(handle)`.
+///
+/// # Examples
+///
+/// Share a region with a child that you start:
+///
+/// ```no_run
+/// use std::process::Command;
+/// use tutti_ipc_shm::{Format, Region};
+///
+/// let format = Format { magic: *b"example!", version: 1, layout: 0 };
+/// let (region, memory) = Region::create(4096, &format)?;
+///
+/// let mut command = Command::new("my-child");
+/// let share = memory.share_with(&mut command)?; // before the start
+/// let child = command.spawn()?;
+/// let number = share.handle(&child)?; // after it: send `number` to the child
+/// drop(memory); // `region` stays usable
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug)]
 pub struct RegionHandle(OwnedHandle);
 
 impl RegionHandle {
-    /// Arranges for the child that `command` spawns to receive the region, and returns the
-    /// [`Share`] to finish after the spawn: [`Share::handle`] gives the number to send the child
-    /// for [`Region::open`].
+    /// Prepares `command` so that the child it starts receives the region.
     ///
-    /// The `Share` has a duplicate of this handle, so this one may be dropped before the spawn. On
-    /// Unix the child inherits the duplicate at the same number (the call adds a `pre_exec` step to
-    /// `command`; every other descriptor stays close-on-exec). On Windows nothing is inherited; see
-    /// [`Share`].
+    /// Returns a [`Share`]. After the child is started, [`Share::handle`] gives the number to send
+    /// it, and the child passes that number to [`Region::open`].
+    ///
+    /// The `Share` holds a duplicate of this handle, so this one may be dropped before the child is
+    /// started. See [`RegionHandle`] for an example.
     ///
     /// # Errors
     ///
-    /// [`ShareError::Io`] when the system refuses.
+    /// Returns [`ShareError::Io`] if the system refuses.
+    ///
+    /// # Platform-specific behavior
+    ///
+    /// On Unix, the child inherits the duplicate at the same number, through a `pre_exec` step
+    /// added to `command`. Every other descriptor stays close-on-exec. On Windows nothing is
+    /// inherited; see [`Share`].
     pub fn share_with(&self, command: &mut Command) -> Result<Share, ShareError> {
         Ok(Share::new(sys::share_with(&self.0, command)?))
     }
 
-    /// An owned duplicate of the handle, to send to another process, which opens it with
-    /// [`Region::open_owned`]; as
+    /// Returns an owned duplicate of the handle, to send to another process.
+    ///
+    /// The other process opens it with [`Region::open_owned`]. The duplicate is not inherited by
+    /// child processes. This is the counterpart of
     /// [`BorrowedFd::try_clone_to_owned`](https://doc.rust-lang.org/std/os/fd/struct.BorrowedFd.html#method.try_clone_to_owned).
-    /// The duplicate is not inherited by children. To send this handle itself, convert it:
-    /// `OwnedHandle::from(handle)`.
     ///
     /// # Errors
     ///
-    /// The system's error when it cannot duplicate the handle.
+    /// Returns the system's error if it cannot duplicate the handle.
     pub fn try_clone_to_owned(&self) -> io::Result<OwnedHandle> {
         self.0.try_clone()
     }
@@ -152,16 +192,28 @@ impl fmt::Debug for Region {
 }
 
 impl Region {
-    /// Creates a zeroed region of `len` payload bytes and stamps `format` into its header. Returns
-    /// it mapped here, and the handle of its memory to give to another process.
+    /// Creates a region of `len` bytes, all zero, labelled with `format`.
     ///
-    /// The magic is stored last, with release ordering: a peer that reads the magic sees the rest
-    /// of the header.
+    /// Returns the region, ready to use in this process, and the handle to give to another.
+    ///
+    /// The magic is stored last, with release ordering. A process that reads the magic therefore
+    /// sees the rest of the header too.
     ///
     /// # Errors
     ///
-    /// [`CreateError::TooLarge`] when `len` plus the header overflows, [`CreateError::Io`] when
-    /// the system refuses the memory object or its mapping.
+    /// * [`CreateError::TooLarge`] if `len` plus the header overflows.
+    /// * [`CreateError::Io`] if the system refuses the memory or its mapping.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tutti_ipc_shm::{Format, Region};
+    ///
+    /// let format = Format { magic: *b"example!", version: 1, layout: 0 };
+    /// let (region, handle) = Region::create(100, &format)?;
+    /// assert_eq!(region.len(), 100);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn create(len: usize, format: &Format) -> Result<(Region, RegionHandle), CreateError> {
         let size = len
             .checked_add(HEADER)
@@ -178,23 +230,40 @@ impl Region {
         Ok((region, RegionHandle(object)))
     }
 
-    /// Opens the region a parent shared, from the [`Handle`] its
-    /// [`share_with`](RegionHandle::share_with) gave.
+    /// Opens, in a child process, the region its parent shared.
     ///
-    /// Checks the header against `format` and the object's size against the header before any
-    /// payload byte is used. The handle is taken: once the region is mapped and checked it is
-    /// closed, and the number names nothing. Only a handle that was given to this process and not
-    /// opened yet is taken: on Unix one that is not close-on-exec, on Windows one that is
-    /// inheritable, as [`Share`] gives them and no handle this process opened itself is. A refused
-    /// handle is left as it was.
+    /// `handle` is the number that [`Share::handle`] returned to the parent. The header is compared
+    /// with `format`, and the object's size with the header, before any byte of your data is used.
+    ///
+    /// A successful call closes the handle, and the number then names nothing. A refused handle is
+    /// left as it was.
+    ///
+    /// Only a handle that was given to this process and not opened yet is accepted. On Unix that is
+    /// a descriptor without close-on-exec, on Windows an inheritable handle, as [`Share`] makes
+    /// them. No handle this process opened itself looks like that.
     ///
     /// # Errors
     ///
-    /// [`OpenError::BadMagic`], [`OpenError::Version`] and [`OpenError::Layout`] when the header
-    /// is not `format`; [`OpenError::TooSmall`] when the object is shorter than its header says;
-    /// [`OpenError::NotSealed`] on Linux for an object that can still shrink;
-    /// [`OpenError::BadHandle`] and [`OpenError::Io`] when `handle` is not an inherited, mappable
-    /// object.
+    /// * [`OpenError::BadMagic`], [`OpenError::Version`] or [`OpenError::Layout`] if the header is
+    ///   not `format`.
+    /// * [`OpenError::TooSmall`] if the object is shorter than its header says.
+    /// * [`OpenError::NotSealed`] on Linux if the object can still change size.
+    /// * [`OpenError::BadHandle`] or [`OpenError::Io`] if `handle` is not an inherited object that
+    ///   can be mapped.
+    ///
+    /// # Examples
+    ///
+    /// The child reads the number its parent wrote on its standard input:
+    ///
+    /// ```no_run
+    /// use tutti_ipc_shm::{Format, Handle, Region};
+    ///
+    /// let format = Format { magic: *b"example!", version: 1, layout: 0 };
+    /// let mut line = String::new();
+    /// std::io::stdin().read_line(&mut line)?;
+    /// let region = Region::open(line.trim().parse::<Handle>()?, &format)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn open(handle: Handle, format: &Format) -> Result<Region, OpenError> {
         let inherited = sys::Inherited::new(handle.get()).map_err(refused)?;
         let region = Region::checked(sys::map_object(inherited.borrow()), format)?;
@@ -204,14 +273,32 @@ impl Region {
         Ok(region)
     }
 
-    /// Opens a region from a handle this process owns, received in a message from the process that
-    /// made it. The checks are those of [`open`](Region::open).
+    /// Opens a region from a handle this process owns.
+    ///
+    /// Use it for a handle that arrived in a message from the process that made the region. It
+    /// makes the same checks as [`open`](Region::open).
     ///
     /// The handle is closed before this returns, whether the region is opened or refused.
     ///
     /// # Errors
     ///
     /// As [`open`](Region::open).
+    ///
+    /// # Examples
+    ///
+    /// A region labelled with another version is refused:
+    ///
+    /// ```
+    /// use tutti_ipc_shm::{Format, OpenError, Region};
+    ///
+    /// let format = Format { magic: *b"example!", version: 1, layout: 0 };
+    /// let (_region, handle) = Region::create(64, &format)?;
+    ///
+    /// let newer = Format { version: 2, ..format };
+    /// let error = Region::open_owned(handle.into(), &newer).unwrap_err();
+    /// assert!(matches!(error, OpenError::Version { ours: 2, theirs: 1 }));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn open_owned(handle: OwnedHandle, format: &Format) -> Result<Region, OpenError> {
         Region::checked(sys::map_owned(&handle), format)
     }
@@ -265,24 +352,42 @@ impl Region {
         })
     }
 
-    /// Returns the payload length in bytes.
+    /// Returns the number of bytes of data.
     #[must_use]
     pub fn len(&self) -> usize {
         self.inner.len
     }
 
-    /// Returns `true` when the payload has no bytes.
+    /// Returns `true` if the region has no bytes of data.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.inner.len == 0
     }
 
-    /// Returns the 32-bit atomic at `offset`.
+    /// Returns the 32-bit atomic number at `offset`.
     ///
     /// # Errors
     ///
-    /// [`RangeError`] when the four bytes are not inside the payload or `offset` is not a multiple
-    /// of 4.
+    /// Returns a [`RangeError`] if the four bytes are not all inside the region, or if `offset` is
+    /// not a multiple of 4.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::atomic::Ordering;
+    /// use tutti_ipc_shm::{Format, RangeError, Region};
+    ///
+    /// let format = Format { magic: *b"example!", version: 1, layout: 0 };
+    /// let (region, _handle) = Region::create(64, &format)?;
+    ///
+    /// let count = region.atomic_u32(4)?;
+    /// count.fetch_add(1, Ordering::Relaxed);
+    /// assert_eq!(count.load(Ordering::Relaxed), 1);
+    ///
+    /// let refused = region.atomic_u32(2).unwrap_err();
+    /// assert_eq!(refused, RangeError::Misaligned { offset: 2, align: 4 });
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn atomic_u32(&self, offset: usize) -> Result<SharedU32, RangeError> {
         let cell = self.cell::<AtomicU32>(offset)?;
         Ok(SharedU32 {
@@ -291,12 +396,26 @@ impl Region {
         })
     }
 
-    /// Returns the 64-bit atomic at `offset`.
+    /// Returns the 64-bit atomic number at `offset`.
     ///
     /// # Errors
     ///
-    /// [`RangeError`] when the eight bytes are not inside the payload or `offset` is not a
-    /// multiple of 8.
+    /// Returns a [`RangeError`] if the eight bytes are not all inside the region, or if `offset` is
+    /// not a multiple of 8.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::atomic::Ordering;
+    /// use tutti_ipc_shm::{Format, Region};
+    ///
+    /// let format = Format { magic: *b"example!", version: 1, layout: 0 };
+    /// let (region, _handle) = Region::create(64, &format)?;
+    ///
+    /// region.atomic_u64(56)?.store(48_000, Ordering::Release);
+    /// assert!(region.atomic_u64(64).is_err()); // past the end
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn atomic_u64(&self, offset: usize) -> Result<SharedU64, RangeError> {
         let cell = self.cell::<AtomicU64>(offset)?;
         Ok(SharedU64 {
@@ -305,20 +424,40 @@ impl Region {
         })
     }
 
-    /// Copies `buf.len()` bytes starting at `offset` into `buf`, as relaxed atomic loads of whole
-    /// 8-byte words.
+    /// Copies bytes from the region, starting at `offset`, into `buf`.
     ///
-    /// A peer writing the same words can make the copy a mix of old and new words but never
-    /// undefined behaviour. Trust the bytes only under a protocol that checks them, such as a
-    /// sequence number read before and after. The one access width is a word, so that a copy and a
-    /// peer's copy of the same bytes never overlap at different widths; a caller with a length
-    /// that is not a multiple of 8 copies the words and trims.
+    /// Both `offset` and `buf.len()` are multiples of 8. For another length, copy whole words and
+    /// use the part you need.
+    ///
+    /// The copy is made of relaxed atomic loads of 8-byte words. If the other process writes the
+    /// same words meanwhile, you may get a mix of old and new ones, but never undefined behavior.
+    /// Trust the bytes only under a rule that checks them, such as a counter read before and after.
+    /// Every copy uses the same word size, so two copies of the same bytes never overlap at
+    /// different widths.
     ///
     /// # Errors
     ///
-    /// [`RangeError::OutOfRange`] when the range is not inside the payload;
-    /// [`RangeError::Misaligned`] when `offset` is not a multiple of 8;
-    /// [`RangeError::NotWords`] when `buf.len()` is not.
+    /// * [`RangeError::OutOfRange`] if the range is not inside the region.
+    /// * [`RangeError::Misaligned`] if `offset` is not a multiple of 8.
+    /// * [`RangeError::NotWords`] if `buf.len()` is not a multiple of 8.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tutti_ipc_shm::{Format, RangeError, Region};
+    ///
+    /// let format = Format { magic: *b"example!", version: 1, layout: 0 };
+    /// let (region, _handle) = Region::create(16, &format)?;
+    ///
+    /// region.write(0, b"440 Hz!!")?;
+    /// let mut bytes = [0; 8];
+    /// region.read(0, &mut bytes)?;
+    /// assert_eq!(&bytes, b"440 Hz!!");
+    ///
+    /// // Only whole words are copied.
+    /// assert_eq!(region.write(0, b"440"), Err(RangeError::NotWords { len: 3 }));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn read(&self, offset: usize, buf: &mut [u8]) -> Result<(), RangeError> {
         let src = self.words(offset, buf.len())?;
         for (i, chunk) in buf.as_chunks_mut::<8>().0.iter_mut().enumerate() {
@@ -331,11 +470,16 @@ impl Region {
         Ok(())
     }
 
-    /// Copies `data` into the region starting at `offset`, as relaxed atomic stores of whole 8-byte
-    /// words.
+    /// Copies `data` into the region, starting at `offset`.
     ///
-    /// A peer reading the same bytes may see a mix of old and new words; publish the write with a
-    /// release store to a sequence number the peer checks.
+    /// Both `offset` and `data.len()` are multiples of 8. The copy is made of relaxed atomic stores
+    /// of 8-byte words.
+    ///
+    /// A process reading the same bytes meanwhile may see a mix of old and new words. To tell it
+    /// that the data is complete, store a counter afterwards with release ordering, and have it
+    /// check that counter.
+    ///
+    /// See [`read`](Region::read) for an example.
     ///
     /// # Errors
     ///
@@ -440,6 +584,7 @@ macro_rules! shared_cell {
         /// alive, so the cell is valid for as long as the pointer or a clone of it exists, and it
         /// dereferences to the atomic (the `Deref` is the smart pointer's, with the cell as its
         /// only target).
+        // `Deref` is the smart pointer's, with the cell as its only target.
         #[derive(Clone)]
         pub struct $name {
             _region: Arc<Inner>,

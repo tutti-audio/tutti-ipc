@@ -1,28 +1,39 @@
-//! Cross-process shared memory: an anonymous region a parent creates and hands to a child.
+//! Memory that two processes can both read and write.
 //!
-//! A [`Region`] is a fixed-size block of memory mapped in two processes. The parent
-//! [`create`](Region::create)s it with a [`Format`] (magic, version, layout fingerprint), which
-//! gives the mapping and, apart from it, a [`RegionHandle`]. It shares the handle with the child it
-//! spawns ([`share_with`](RegionHandle::share_with)), and the child [`open`](Region::open)s the
-//! region from the [`Handle`] number it was given; both sides check the header before using a
-//! byte. Nothing names the region in a file system or object namespace, so no third process can
-//! open it.
+//! A *process* is a running program with memory of its own. No other process can see that memory,
+//! which is why a program may run a plugin that might crash in a second process: the crash stays
+//! there. The two still have to exchange data. *Shared memory* is a block of memory that the system
+//! maps into both of them, so that what one writes the other can read without copying it through
+//! the system.
 //!
-//! A child that is already running is given a region by sending it an [`OwnedHandle`] (the
-//! [`RegionHandle`] converted, or a duplicate of it, sent by `SCM_RIGHTS` on Unix or
-//! `DuplicateHandle` on Windows), which it opens with [`open_owned`](Region::open_owned).
+//! This crate gives you that block, as a [`Region`]. To reach it, the other process needs a
+//! *handle*: the system's token for an open object, called a *file descriptor* on Unix and a
+//! `HANDLE` on Windows. The region has no name, so only a process that was given a handle can open
+//! it.
 //!
-//! A mapped region keeps no descriptor or handle open in either process: opening one closes what
-//! it was opened from, and the creator's is the [`RegionHandle`], to drop when it has been given
-//! away.
+//! # Examples
 //!
-//! The crate knows nothing about what lives in the region. Another process may write any byte at
-//! any moment, so a region is read and written only through atomic cells ([`SharedU32`],
-//! [`SharedU64`]) and by-value copies of checked ranges ([`Region::read`], [`Region::write`]);
-//! there is no reference to shared bytes. The companion crates `tutti-ipc-notify` (wake a
-//! peer) and `tutti-ipc-exchange` (request and reply) are built on it.
+//! Create a region and open it a second time. Here both ends are in one process, and the second
+//! [`Region`] stands in for the other process's:
 //!
-//! Supported: Linux, macOS 15 and later, and Windows.
+//! ```
+//! use std::sync::atomic::Ordering;
+//! use tutti_ipc_shm::{Format, Region};
+//!
+//! // What both sides expect to find: a name, a version and a layout fingerprint.
+//! const FORMAT: Format = Format { magic: *b"my-app!!", version: 1, layout: 0 };
+//!
+//! let (mine, handle) = Region::create(4096, &FORMAT)?;
+//! let theirs = Region::open_owned(handle.into(), &FORMAT)?;
+//!
+//! // One side stores a number, and the other reads it.
+//! mine.atomic_u64(0)?.store(440, Ordering::Release);
+//! assert_eq!(theirs.atomic_u64(0)?.load(Ordering::Acquire), 440);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Give the region to a process you start. [`share_with`](RegionHandle::share_with) is called
+//! before the start and [`Share::handle`] after it, and the child is told the number:
 //!
 //! ```no_run
 //! use std::io::Write;
@@ -47,6 +58,28 @@
 //! # child.kill()?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! # Sharing with a child that is already running
+//!
+//! Send it an [`OwnedHandle`] in a message: the [`RegionHandle`] converted, or a duplicate of it.
+//! It goes by `SCM_RIGHTS` on Unix and `DuplicateHandle` on Windows. The child opens it with
+//! [`Region::open_owned`].
+//!
+//! # Reading and writing
+//!
+//! The other process may write any byte at any moment. So a region gives no `&[u8]` to its
+//! contents, only two safe ways in:
+//!
+//! * atomic numbers ([`SharedU32`], [`SharedU64`]), which both sides can read and change;
+//! * copies of a checked range into or out of your own buffer ([`Region::read`],
+//!   [`Region::write`]).
+//!
+//! The crate knows nothing about what you put there. To wake the other process when you have
+//! written, use `tutti-ipc-notify`. To send a request and get a reply, use `tutti-ipc-exchange`.
+//!
+//! # Platform support
+//!
+//! Linux, macOS 15 and later, and Windows.
 
 #![deny(unsafe_code)]
 
@@ -65,3 +98,7 @@ pub use share::Share;
 pub use sys::OwnedHandle;
 #[cfg(windows)]
 pub use take::take_inherited;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

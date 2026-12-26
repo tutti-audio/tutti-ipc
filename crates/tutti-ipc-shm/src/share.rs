@@ -5,23 +5,27 @@ use crate::error::ShareError;
 use crate::handle::Handle;
 use crate::sys;
 
-/// An object on its way to a child process: made by `share_with` before the spawn, finished by
-/// [`handle`](Share::handle) after it.
+/// An object on its way to a child process.
 ///
-/// - Unix: `share_with` makes the child inherit the descriptor at the same number (a `pre_exec`
-///   step on the `Command`); `handle` returns that number.
-/// - Windows: nothing is inherited, so no other child of the process ever sees the object.
-///   `handle` duplicates the object into the spawned child's process (`DuplicateHandle`) and returns
-///   the value it has there.
+/// `share_with` makes one before the child is started, and [`handle`](Share::handle) finishes it
+/// afterwards. `handle` returns the number to send the child, for example as a line on its standard
+/// input. See [`RegionHandle`](crate::RegionHandle) for an example.
 ///
-/// What the child gets is inheritable, which marks it as not opened yet: open it before the child
-/// starts any process of its own.
+/// The object in the child is marked as not opened yet. The child should open it before it starts
+/// any process of its own.
 ///
-/// Either way the child gets the number only when the parent sends it (as a line on the child's
-/// standard input, a message on a channel the two already share), and it opens the object from it.
 /// A `Share` keeps a duplicate of the object's handle open until it is finished or dropped, so the
-/// number stays valid for the spawn; finish it after the spawn and nothing of it is left here,
+/// number stays valid for the start of the child. Once it is finished, nothing of it is left here,
 /// however long the `Command` lives.
+///
+/// # Platform-specific behavior
+///
+/// On Unix, `share_with` adds a `pre_exec` step to the `Command`. That step clears the
+/// close-on-exec flag (`fcntl`), so the child inherits the file descriptor at the same number.
+///
+/// On Windows nothing is inherited, so no other child of this process ever sees the object.
+/// `handle` duplicates it into the one child (`DuplicateHandle`) and returns the value it has
+/// there.
 #[must_use = "a Share has no effect until `handle` is called after the spawn"]
 pub struct Share(sys::Share);
 
@@ -30,26 +34,47 @@ impl Share {
         Share(share)
     }
 
-    /// A share of the Windows handle `handle`, for an object another crate owns (an event, a
-    /// pipe). The child's copy is not inheritable.
+    /// Creates a share of a Windows handle that another crate owns, such as a pipe.
+    ///
+    /// The child's copy is not inheritable. Call [`handle`](Share::handle) once the child is
+    /// started.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[cfg(windows)]
+    /// # fn demo(pipe: std::os::windows::io::OwnedHandle) -> Result<(), Box<dyn std::error::Error>> {
+    /// use std::process::Command;
+    /// use tutti_ipc_shm::Share;
+    ///
+    /// let share = Share::from_handle(pipe);
+    /// let child = Command::new("my-child").spawn()?;
+    /// let number = share.handle(&child)?; // send this to the child
+    /// # Ok(())
+    /// # }
+    /// ```
     #[cfg(windows)]
     pub fn from_handle(handle: std::os::windows::io::OwnedHandle) -> Share {
         Share(sys::Share::new(handle, false))
     }
 
-    /// As [`from_handle`](Share::from_handle), for a child that takes its copy with
-    /// [`take_inherited`](crate::take_inherited): the copy is inheritable until it is taken.
+    /// Creates a share for a handle the child takes with [`take_inherited`](crate::take_inherited).
+    ///
+    /// As [`from_handle`](Share::from_handle), but the child's copy is inheritable until it is
+    /// taken. See [`take_inherited`](crate::take_inherited) for an example.
     #[cfg(windows)]
     pub fn from_handle_to_take(handle: std::os::windows::io::OwnedHandle) -> Share {
         Share(sys::Share::new(handle, true))
     }
 
-    /// Gives the spawned `child` the object and returns the number to send it.
+    /// Gives the started `child` the object, and returns the number to send it.
+    ///
+    /// See [`RegionHandle`](crate::RegionHandle) for an example.
     ///
     /// # Errors
     ///
-    /// [`ShareError::Io`] on Windows when the system refuses to duplicate the handle into the
-    /// child, for example because it has already exited.
+    /// Returns [`ShareError::Io`] on Windows if the system refuses to duplicate the handle into the
+    /// child, for example because the child has already exited.
     pub fn handle(self, child: &Child) -> Result<Handle, ShareError> {
         Ok(Handle::new(self.0.handle(child)?))
     }
