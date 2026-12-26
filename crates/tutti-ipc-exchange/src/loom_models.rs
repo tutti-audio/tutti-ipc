@@ -1,8 +1,8 @@
 //! Loom models of the request and reply protocol, run with `--cfg loom` (CI's environment sets it)
 //! over the shipped `core` code with loom's atomics as the memory.
 //!
-//! A notification channel is modelled by a flag with `Relaxed` accesses that answers "notified" spuriously a few
-//! times and then "timed out": the real notification protocol is modelled in
+//! A notification channel is modelled by a flag with `Relaxed` accesses that answers "notified"
+//! spuriously a few times and then "timed out": the real notification protocol is modelled in
 //! `tutti-ipc-notify`, and a model channel that synchronised would hide a missing ordering here.
 //! Only the words and fences of the protocol carry data between the two threads. Payloads are 16
 //! bytes (two words) of one repeated byte, so a copy that mixes two writes is visible.
@@ -60,10 +60,10 @@
 //!   head, can put the old epoch's stamp over the new one: the passed-over request then answers
 //!   `NotYet` where the model wants `Skipped`.
 //! - `a_disconnect_ends_a_wait_that_is_just_beginning`: the disconnect runs while the requester is
-//!   anywhere between its first look and its sleep. Its reply channel is `Level`, which sleeps until
-//!   notified and publishes what came before the notification, as the real one does, so a lost
-//!   wake is a deadlock: `disconnect` without its `notify`, or with the `notify` before the flag
-//!   is raised.
+//!   anywhere between its first look and its sleep. Its reply channel is `Level`, which sleeps
+//!   until notified and publishes what came before the notification, as the real one does, so a
+//!   lost wake is a deadlock: `disconnect` without its `notify`, or with the `notify` before the
+//!   flag is raised.
 //! - `a_disconnect_ends_a_responders_wait_that_is_just_beginning`: the same for the responder, with
 //!   no deadline: its `disconnect` without the `notify`, or with the `notify` before the flag.
 //! - `a_dropped_requester_ends_a_wait_after_its_last_request_is_taken` and

@@ -1,81 +1,41 @@
-//! A request and reply between two processes, against a deadline or waiting as long as it takes.
+//! Send a request to another process and get a reply, waiting no longer than you choose.
 //!
-//! A [`Requester`] [`send`](Requester::send)s a request and a [`Responder`] answers it with
-//! [`reply`](Responder::reply); the requester asks for the reply by its [`Seq`] with
-//! [`try_recv`](Requester::try_recv), [`recv`](Requester::recv),
-//! [`recv_timeout`](Requester::recv_timeout) or [`recv_deadline`](Requester::recv_deadline), as it
-//! would from an `mpsc` channel. The two ends share a [`tutti_ipc_shm::Region`] holding a ring of
-//! slots and two [`tutti_ipc_notify`] channels that wake whichever side is waiting. Payloads are
-//! bytes: the caller serialises.
+//! A *process* is a running program with memory of its own. A program may run a plugin that might
+//! crash in a second process, so that the crash stays there. It then has to hand that process some
+//! audio and get the result back. An audio thread cannot wait for long: it has a few milliseconds
+//! to produce sound. So the wait has a *deadline*, the moment at which it gives up.
 //!
-//! # Who asks
+//! An *exchange* is the connection this crate makes. One end, the [`Requester`], sends requests.
+//! The other, the [`Responder`], answers them. Both use a piece of [shared memory](tutti_ipc_shm),
+//! and a request or a reply is a slice of bytes, which you encode as you like.
 //!
-//! The parent makes the exchange and gives the other end to its child. Either may be the one that
-//! asks, which the parent chooses by the end it makes:
+//! # Examples
 //!
-//! | | the parent makes | the child opens |
-//! |---|---|---|
-//! | the parent asks | [`Requester::create`] | [`Responder::open`], [`Responder::open_owned`] |
-//! | the child asks | [`Responder::create`] | [`Requester::open`], [`Requester::open_owned`] |
+//! One request and its reply. Both ends are in one process and one thread here, as
+//! [`std::sync::mpsc::channel`] would make them:
 //!
-//! Everything below holds in both. Two things differ. A [`restart`](Requester::restart), for the
-//! replacement of a child that answers, has no counterpart for a child that asks: an exchange has
-//! one requester in its life, so its replacement gets an exchange of its own. And an exchange is
-//! opened only by the side it was made for: the other's `open` is refused.
+//! ```
+//! use tutti_ipc_exchange::{Layout, channel};
 //!
-//! # Guarantees
+//! // Requests and replies of up to 16 bytes, with room for 8 of them.
+//! let (mut requester, mut responder) = channel(Layout::new(16, 16, 8)?)?;
 //!
-//! - **Deadlines.** Every wait with one ends at it, whatever the other process does, including when
-//!   it is killed. A deadline of "now" is the non-blocking form: there are no modes.
-//! - **A death seen elsewhere ends the wait.** A killed process says nothing itself; the thread
-//!   that sees it exit ends the other end's waits at once with a [`DisconnectHandle`]. It is how a
-//!   wait with no deadline ([`Requester::recv`], [`Responder::recv`]) ends when the peer dies; a
-//!   dropped end (which includes a panic that unwinds past it) ends it by itself. The same handle
-//!   stops an end for any other reason.
-//! - **Whole replies to the asked request.** The reply copied out is checked after the copy: a
-//!   slot overwritten while it was read is thrown away and counted, and a reply to any other
-//!   request, or of an earlier epoch, is never returned.
-//! - **One writer per slot.** A reply is written under a claim of its slot (a compare-exchange
-//!   from the stamp read before writing), so a second reply to the same request
-//!   ([`ReplyError::AlreadyReplied`]) and an old responder racing a new one after a restart
-//!   ([`ReplyError::Busy`], [`ReplyError::Superseded`]) are refused before a word is written.
-//! - **Lost requests are counted** on both sides: the requester counts the slots it reused while
-//!   their request was unanswered ([`RequesterCounts::overwritten`]), the responder the requests it
-//!   passed over ([`ResponderCounts::skipped`]).
-//! - **Late replies.** A reply that comes after its wait gave up is counted
-//!   ([`RequesterCounts::late`]) and goes to no other request: a reply is delivered only to the
-//!   `recv` that names its number.
-//! - **A responder that moved on is answered at once.** If the responder has replied to a later
-//!   request without replying to this one (it takes the newest request and passes over older ones),
-//!   the wait ends with [`Skipped`](RecvReplyTimeoutError::Skipped) instead of running out the deadline.
-//! - **Restarts.** [`Requester::restart`] starts a new epoch, so a respawned responder is not
-//!   mistaken for the one it replaces, nor the old one's late replies for the new one's.
+//! // The asking side:
+//! let seq = requester.send(b"hello")?;
 //!
-//! One requester and one responder per exchange; make another exchange for another stream. No call
-//! that sends, receives, replies, restarts or disconnects allocates or takes a lock. The crate has
-//! no `unsafe` code.
+//! // The answering side:
+//! let mut request = [0; 16];
+//! let received = responder.try_recv(&mut request)?;
+//! responder.reply(received.seq, &request[..received.len].to_ascii_uppercase())?;
 //!
-//! `create` returns this process's end and, apart from it, the [`PeerHandles`] the other end is
-//! built from. They reach a child process in one of two ways: inherited, through
-//! [`PeerHandles::share_with`] before the spawn and `open`; or, for a child already running, as
-//! owned handles (`Vec::<OwnedHandle>::from(peer)`), sent in a message and opened with
-//! `open_owned`.
+//! // The asking side:
+//! let mut reply = [0; 16];
+//! let len = requester.try_recv(seq, &mut reply)?;
+//! assert_eq!(&reply[..len], b"HELLO");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 //!
-//! # What an exchange keeps open
-//!
-//! An end maps the region and closes the handle it mapped it from, so a process's exchanges cost
-//! it no file descriptors on Linux and macOS, however many there are:
-//!
-//! | | Linux | macOS | Windows |
-//! |---|---|---|---|
-//! | a [`Requester`] or [`Responder`] | nothing: it waits on a futex in the region | nothing: it waits on a word of the region (`os_sync`) | 4 `HANDLE`s: the event it waits on and a second handle to it for its [`DisconnectHandle`]s, the event it sets, and the timer of its waits (none before Windows 10 version 1803) |
-//! | a [`PeerHandles`], until dropped or converted | 1 descriptor, the region's | 1 descriptor | 3 `HANDLE`s: the section and two events |
-//! | a [`Share`], until finished or dropped | 1 descriptor | 1 descriptor | 3 `HANDLE`s |
-//!
-//! A [`DisconnectHandle`] keeps its end's second event handle open (Windows) until it is dropped,
-//! also after the end is.
-//!
-//! In one process (as `mpsc::channel`):
+//! With the responder on a thread of its own, each side waits for the other:
 //!
 //! ```
 //! use std::time::Duration;
@@ -95,6 +55,21 @@
 //! # responder.join().unwrap();
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! # Two processes
+//!
+//! The parent makes the exchange and gives the other end to its child. Either of them may be the
+//! one that asks:
+//!
+//! | | the parent makes | the child opens |
+//! |---|---|---|
+//! | the parent asks | [`Requester::create`] | [`Responder::open`], [`Responder::open_owned`] |
+//! | the child asks | [`Responder::create`] | [`Requester::open`], [`Requester::open_owned`] |
+//!
+//! `create` returns this process's end and the [`PeerHandles`] for the other one. A *handle* is the
+//! system's token for an open object, a file descriptor on Unix. A child that you start inherits
+//! the handles: call [`PeerHandles::share_with`] before the start, and the child calls `open`. A
+//! child that already runs is sent them in a message, and calls `open_owned`.
 //!
 //! A child that asks its parent, and waits as long as it takes:
 //!
@@ -138,6 +113,52 @@
 //! let n = requester.recv(seq, &mut reply)?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! Two things differ between the two arrangements. Only a parent that asks can
+//! [`restart`](Requester::restart) the exchange for a new child: an exchange has one requester in
+//! its life. And an exchange is opened only by the side it was made for.
+//!
+//! # What you can rely on
+//!
+//! * Every wait with a deadline ends at it, whatever the other process does, even if it is killed.
+//! * A reply is the whole reply to the request you named. A reply that was overwritten while it was
+//!   copied is thrown away and counted.
+//! * A request the responder passed over is answered at once with
+//!   [`Skipped`](RecvReplyTimeoutError::Skipped), instead of running to the deadline.
+//! * A reply that comes after its wait gave up never reaches another request.
+//! * Each request gets at most one reply. A second one is refused.
+//! * No call that sends, receives, replies, restarts or disconnects allocates memory or takes a
+//!   lock.
+//!
+//! A dead process says nothing by itself. A thread that sees it exit ends the other side's waits
+//! with a [`DisconnectHandle`]. Dropping an end, also during a panic, has the same effect.
+//!
+//! One exchange joins one requester and one responder. For a second stream of requests, make a
+//! second exchange.
+//!
+//! # Which type?
+//!
+//! To send messages that are all delivered, in order, use `tutti-ipc-channel`. It may block, so it
+//! is not for an audio thread. To only wake the other process, use `tutti-ipc-notify`.
+//!
+//! # Platform-specific behavior
+//!
+//! Linux, macOS 15 and later, and Windows. An end maps the shared memory and closes the handle it
+//! mapped it from. On Linux and macOS an exchange therefore costs no file descriptors once its ends
+//! are built:
+//!
+//! | | Linux | macOS | Windows |
+//! |---|---|---|---|
+//! | a [`Requester`] or [`Responder`] | nothing: it waits on a futex in the region | nothing: it waits on a word of the region (`os_sync`) | 4 `HANDLE`s: the event it waits on and a second handle to it for its [`DisconnectHandle`]s, the event it sets, and the timer of its waits (none before Windows 10 version 1803) |
+//! | a [`PeerHandles`], until dropped or converted | 1 descriptor, the region's | 1 descriptor | 3 `HANDLE`s: the section and two events |
+//! | a [`Share`], until finished or dropped | 1 descriptor | 1 descriptor | 3 `HANDLE`s |
+//!
+//! On Windows a [`DisconnectHandle`] keeps its end's second event handle open until it is dropped,
+//! also after the end is.
+//!
+//! # Safety
+//!
+//! The crate has no `unsafe` code.
 
 #![forbid(unsafe_code)]
 // Under `cfg(loom)` only the protocol and its models are built.
@@ -171,3 +192,7 @@ pub use error::{
 pub use exchange::{DisconnectHandle, Handles, PeerHandles, Requester, Responder, Share, channel};
 pub use layout::{Layout, LayoutError};
 pub use types::{Received, RequesterCounts, ResponderCounts, Seq};
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

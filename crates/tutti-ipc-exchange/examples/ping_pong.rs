@@ -1,5 +1,6 @@
-//! Round trips between two threads, as a rough benchmark:
-//! `cargo run --release --example ping_pong -- [spin_us] [answer_after_us]`.
+//! Measures how long a request and its reply take between two threads, as a rough benchmark.
+//!
+//! Run it with `cargo run --release --example ping_pong -- [spin_us] [answer_after_us]`.
 //!
 //! `spin_us` is the requester's [`set_spin`](tutti_ipc_exchange::Requester::set_spin), and
 //! `answer_after_us` how long the responder works (busy) before it replies; both are 0 by default.

@@ -1,5 +1,5 @@
-//! The request and reply protocol, over any [`Mem`] and [`Notify`] and [`Listen`]: the shipped code runs over a
-//! region and notification channels, the loom models over loom's atomics.
+//! The request and reply protocol, over any [`Mem`] and [`Notify`] and [`Listen`]: the shipped code
+//! runs over a region and notification channels, the loom models over loom's atomics.
 //!
 //! One requester and one responder share a ring of `depth` slots. A request with sequence number
 //! `seq` goes in slot `seq % depth` and its reply in the same slot's reply half; each half is a

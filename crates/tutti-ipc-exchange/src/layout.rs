@@ -19,7 +19,7 @@ pub(crate) const PARENT_ASKS: [u8; 8] = *b"tuttixch";
 pub(crate) const CHILD_ASKS: [u8; 8] = *b"tuttixcr";
 const VERSION: u32 = 2;
 
-/// Why a [`Layout`] is refused.
+/// The error returned by [`Layout::new`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum LayoutError {
@@ -29,7 +29,7 @@ pub enum LayoutError {
         /// The refused depth.
         depth: usize,
     },
-    /// A payload length is above [`Layout::MAX_PAYLOAD`].
+    /// A length is above [`Layout::MAX_PAYLOAD`].
     #[error("a payload of {len} bytes is above the {max} byte limit")]
     TooLong {
         /// The refused length.
@@ -39,16 +39,36 @@ pub enum LayoutError {
     },
 }
 
-/// What an exchange holds: the longest request and reply it carries and how many slots its ring
-/// has. Both ends must be built from equal layouts; the header carries a fingerprint of it and
-/// [`Responder::open`](crate::Responder::open) refuses a mismatch.
+/// The size of an exchange: how long a request and a reply can be, and how many fit at once.
 ///
-/// The ring of `depth` slots lets `depth - 1` requests be outstanding before the oldest slot is
-/// reused; a reply whose slot was reused reads as [`Skipped`](crate::RecvReplyTimeoutError::Skipped).
-/// The region is `depth` times a request and a reply (plus headers), and every slot is touched as
-/// the numbers go round, so large payloads want the smallest depth: 2, for one request in flight
-/// and one sent after a wait on it gave up. A responder still copying a request loses that copy
-/// once `depth` more have been sent, and takes a newer one.
+/// Both ends are built from equal layouts. The shared memory records the layout, and opening it
+/// with another one fails.
+///
+/// # Examples
+///
+/// Room for 8 requests of up to 64 bytes, with replies of up to 128:
+///
+/// ```
+/// use tutti_ipc_exchange::Layout;
+///
+/// let layout = Layout::new(64, 128, 8)?;
+/// assert_eq!((layout.request_len(), layout.reply_len(), layout.depth()), (64, 128, 8));
+/// # Ok::<(), tutti_ipc_exchange::LayoutError>(())
+/// ```
+///
+/// # How deep
+///
+/// The requests go into a ring of `depth` slots, each with room for one request and its reply.
+/// `depth` requests fit; the next one reuses the oldest slot. A request lost that way reads as
+/// [`Skipped`](crate::RecvReplyTimeoutError::Skipped) once the responder has answered a newer one.
+/// A responder still copying a request loses that copy once `depth` more have been sent, and takes
+/// a newer one.
+///
+/// # Memory
+///
+/// The shared memory is `depth` times a request and a reply, plus headers, and every slot is used
+/// in turn. So for large payloads choose a small depth. A depth of 2 allows one request in flight
+/// and one more sent after the wait for the first gave up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Layout {
     request_len: usize,
@@ -69,21 +89,30 @@ const fn round_up(n: usize, to: usize) -> usize {
 }
 
 impl Layout {
-    /// The fewest slots a ring has.
+    /// The smallest depth.
     pub const MIN_DEPTH: usize = 2;
-    /// The most slots a ring has.
+    /// The largest depth.
     pub const MAX_DEPTH: usize = 64;
     /// The longest request or reply, in bytes.
     pub const MAX_PAYLOAD: usize = (1 << 24) - 1;
 
-    /// Checks and builds a layout: requests of up to `request_len` bytes, replies of up to
-    /// `reply_len` bytes, `depth` slots.
+    /// Creates a layout for requests of up to `request_len` bytes, replies of up to `reply_len`
+    /// bytes, and `depth` slots.
     ///
     /// # Errors
     ///
-    /// [`LayoutError::Depth`] unless `depth` is a power of two from 2 to 64 (so a wrapping
-    /// sequence number maps to the same slot on both sides across the wrap);
-    /// [`LayoutError::TooLong`] for a payload above [`Layout::MAX_PAYLOAD`].
+    /// * [`LayoutError::Depth`] if `depth` is not a power of two from 2 to 64. A power of two keeps
+    ///   a number in the same slot on both sides when the numbers wrap.
+    /// * [`LayoutError::TooLong`] if a length is above [`Layout::MAX_PAYLOAD`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tutti_ipc_exchange::{Layout, LayoutError};
+    ///
+    /// assert!(Layout::new(16, 16, 8).is_ok());
+    /// assert_eq!(Layout::new(16, 16, 3), Err(LayoutError::Depth { depth: 3 }));
+    /// ```
     pub fn new(request_len: usize, reply_len: usize, depth: usize) -> Result<Layout, LayoutError> {
         if !depth.is_power_of_two() || !(Self::MIN_DEPTH..=Self::MAX_DEPTH).contains(&depth) {
             return Err(LayoutError::Depth { depth });
