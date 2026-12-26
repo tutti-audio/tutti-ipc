@@ -1,29 +1,33 @@
 use std::io;
 
-/// Why [`channel`](crate::channel) failed.
+/// The error returned by [`channel`](crate::channel).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CreateError {
-    /// Windows: the system refused to create the event the notifier wakes through. Linux and macOS
-    /// need nothing beyond the word and never fail here.
+    /// The system refused to create the event that wakes the listener.
+    ///
+    /// This happens on Windows only. Linux and macOS need nothing beyond the word.
     #[error("creating the notification's operating system object failed")]
     Io(#[from] io::Error),
 }
 
-/// Why [`Notifier::open`](crate::Notifier::open) or [`Listener::open`](crate::Listener::open) failed.
+/// The error returned by [`Notifier::open`](crate::Notifier::open),
+/// [`Listener::open`](crate::Listener::open) and their `open_owned` forms.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum OpenError {
-    /// Windows: the handle is empty or does not name an event this process may use.
+    /// On Windows, the handle is missing or is not an event this process may use.
     #[error("opening the notification's operating system object failed")]
     Io(#[from] io::Error),
 }
 
-/// Why [`Notifier::share`](crate::Notifier::share) or [`Listener::share`](crate::Listener::share) failed.
+/// The error returned when an end cannot be given to a child process.
+///
+/// See [`Notifier::share`](crate::Notifier::share).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ShareError {
-    /// Windows: the system refused to duplicate the event.
+    /// On Windows, the system refused to duplicate the event.
     #[error("sharing the notification's operating system object failed")]
     Io(#[from] io::Error),
 }

@@ -1,22 +1,22 @@
-//! The word protocol every OS shares: one `u32` in shared memory holds the notification's state, and
-//! the OS supplies only "sleep while the word is `PARKED`" and "wake the sleeper".
+//! The word protocol every OS shares: one `u32` in shared memory holds the notification's state,
+//! and the OS supplies only "sleep while the word is `PARKED`" and "wake the sleeper".
 //!
-//! States: `IDLE` (nothing notified, nobody sleeping), `NOTIFIED` (a notification is pending), `PARKED` (the
-//! waiter is asleep or about to sleep). The notifier only ever stores `NOTIFIED`; the waiter moves the
-//! word from `NOTIFIED` to `IDLE` (consuming a notification) and between `IDLE` and `PARKED`. A notification is
-//! a level: notifying a `NOTIFIED` word leaves it `NOTIFIED`.
+//! States: `IDLE` (nothing notified, nobody sleeping), `NOTIFIED` (a notification is pending),
+//! `PARKED` (the waiter is asleep or about to sleep). The notifier only ever stores `NOTIFIED`; the
+//! waiter moves the word from `NOTIFIED` to `IDLE` (consuming a notification) and between `IDLE`
+//! and `PARKED`. A notification is a level: notifying a `NOTIFIED` word leaves it `NOTIFIED`.
 //!
 //! The word is shared, so another process may store anything in it. A wait ends `Woken` only after
 //! it has read `NOTIFIED`, and it writes `PARKED` again before every sleep, so any other value is
 //! replaced and the next sleep is a sleep.
 //!
 //! The orderings: a notification is a `Release` swap and every consuming operation is an `Acquire`
-//! read-modify-write of the word, so what the notifier wrote before the notification is visible to the
-//! waiter after the wait returns `Woken`. The three states change only by read-modify-write on
-//! this one word, which is totally ordered, so a notification either lands before the waiter announces
-//! `PARKED` (the announcing swap returns `NOTIFIED`) or after (the notification's
-//! swap returns `PARKED` and wakes the sleeper); the OS's "sleep only while the word is still
-//! `PARKED`" closes the gap between the announcement and the sleep. No `SeqCst` is needed.
+//! read-modify-write of the word, so what the notifier wrote before the notification is visible to
+//! the waiter after the wait returns `Woken`. The three states change only by read-modify-write on
+//! this one word, which is totally ordered, so a notification either lands before the waiter
+//! announces `PARKED` (the announcing swap returns `NOTIFIED`) or after (the notification's swap
+//! returns `PARKED` and wakes the sleeper); the OS's "sleep only while the word is still `PARKED`"
+//! closes the gap between the announcement and the sleep. No `SeqCst` is needed.
 
 use std::time::Duration;
 

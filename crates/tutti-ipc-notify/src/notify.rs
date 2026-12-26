@@ -8,13 +8,15 @@ use crate::protocol::{self, IDLE, Waited};
 use crate::sync::Ordering;
 use crate::sys::Os;
 
-/// Whether a wait ended because time ran out, as [`std::sync::WaitTimeoutResult`] does for a
-/// condition variable.
+/// Tells whether a wait ended because its time ran out.
+///
+/// It is like [`std::sync::WaitTimeoutResult`], which a condition variable returns. See
+/// [`Listener::wait_timeout`] for an example.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaitTimeoutResult(bool);
 
 impl WaitTimeoutResult {
-    /// Returns `true` if the wait ended because the time ran out, `false` if it was notified.
+    /// Returns `true` if the time ran out, and `false` if the listener was notified.
     #[must_use]
     pub fn timed_out(&self) -> bool {
         self.0
@@ -27,17 +29,35 @@ impl From<Waited> for WaitTimeoutResult {
     }
 }
 
-/// Makes a notification channel on `word`, a zeroed 32-bit word of a
-/// [`Region`](tutti_ipc_shm::Region), and returns its two ends, as [`std::sync::mpsc::channel`] does.
+/// Creates a [`Notifier`] and a [`Listener`] on `word`, as [`std::sync::mpsc::channel`] creates a
+/// sender and a receiver.
 ///
-/// The two ends are for two processes (or two threads): [`Notifier::share`] or
-/// [`Listener::share`] gives one of them to a child, which opens it with
-/// [`Notifier::open`] or [`Listener::open`] over the same word of the region it opened. The word is
-/// set idle.
+/// `word` is a 32-bit number in a [`Region`](tutti_ipc_shm::Region). This call sets it to the idle
+/// state, so use a word that nothing else uses.
+///
+/// The two ends are for two processes, or two threads. To give one to a child process, see
+/// [`Notifier::share`] and [`Listener::share`].
 ///
 /// # Errors
 ///
-/// [`CreateError::Io`] on Windows when the system cannot create the event.
+/// Returns [`CreateError::Io`] on Windows if the system cannot create the event.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+/// use tutti_ipc_notify::channel;
+/// use tutti_ipc_shm::{Format, Region};
+///
+/// let (region, _) = Region::create(64, &Format { magic: *b"notifier", version: 1, layout: 0 })?;
+/// let (notifier, mut listener) = channel(region.atomic_u32(0)?)?;
+///
+/// // Nothing has been notified yet.
+/// assert!(listener.wait_timeout(Duration::ZERO).timed_out());
+/// notifier.notify();
+/// assert!(!listener.wait_timeout(Duration::ZERO).timed_out());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn channel(word: SharedU32) -> Result<(Notifier, Listener), CreateError> {
     let os = Os::create()?;
     let for_listener = os.try_clone()?;
@@ -55,19 +75,20 @@ pub fn channel(word: SharedU32) -> Result<(Notifier, Listener), CreateError> {
     ))
 }
 
-/// The end that notifies: [`notify`](Notifier::notify) wakes the [`Listener`], or makes its next
-/// wait return at once.
+/// The end that wakes: [`notify`](Notifier::notify) wakes the [`Listener`].
 ///
-/// A notification is a level, not a count: two notifications before a wait are one wake, as a
-/// `Thread::unpark` before a `park` is. One is never lost to the order the two sides run in.
+/// If the listener is not waiting yet, its next wait returns at once. A notification is never lost,
+/// whichever side gets there first. It is a flag and not a count, as with
+/// [`Thread::unpark`](std::thread::Thread::unpark) before [`park`](std::thread::park).
 ///
-/// `notify` is one atomic swap, plus a system call only when the listener is asleep; it never
-/// allocates and never takes a lock, so it is safe to call from an audio thread. A word has one
-/// [`Listener`]; another thread that must wake it takes a [`try_clone`](Notifier::try_clone).
+/// `notify` is one atomic swap, plus a system call only when the listener is asleep. It never
+/// allocates and never takes a lock, so it is safe to call from an audio thread.
 ///
-/// This is `tutti-rt-notify`'s [`Notifier`](https://docs.rs/tutti-rt-notify) for another process:
-/// there the other side is an `async` future completed from a tick thread in the same process; here
-/// the [`Listener`] blocks the calling thread against a deadline and may be in another process.
+/// A word has one [`Listener`]. If a second thread must wake it too, give that thread a
+/// [`try_clone`](Notifier::try_clone) of the notifier.
+///
+/// See [`channel`] for an example. This is the counterpart, across processes, of the
+/// [`Notifier`](https://docs.rs/tutti-rt-notify) in `tutti-rt-notify`.
 #[derive(Debug)]
 pub struct Notifier {
     word: SharedU32,
@@ -75,17 +96,34 @@ pub struct Notifier {
 }
 
 impl Notifier {
-    /// Opens the notifier a parent created over `word` (the same word of the same region), with the
-    /// [`Handle`] its [`share`](Notifier::share) gave (`None` where it gave none). The word keeps the state the
-    /// parent left.
+    /// Opens, in a child process, the notifier its parent shared.
     ///
-    /// The handle is taken: it is the notifier's from here on and is closed with it, so it opens
+    /// `word` is the same word of the same region. `handle` is the number [`Share::handle`]
+    /// returned for [`share`](Notifier::share), or `None` if `share` returned nothing. The word
+    /// keeps the state the parent left.
+    ///
+    /// The handle is taken: it now belongs to the notifier and is closed with it, so it opens only
     /// once. Open it before this process starts a child of its own.
     ///
     /// # Errors
     ///
-    /// [`OpenError::Io`] on Windows when `handle` is `None`, was not given to this process or was
-    /// taken already.
+    /// Returns [`OpenError::Io`] on Windows if `handle` is `None`, was not given to this process or
+    /// was taken already.
+    ///
+    /// # Examples
+    ///
+    /// The parent sends two numbers, one for the region and, on Windows only, one for the notifier:
+    ///
+    /// ```no_run
+    /// use tutti_ipc_notify::Notifier;
+    /// use tutti_ipc_shm::{Format, Handle, Region};
+    ///
+    /// fn open(region: Handle, event: Option<Handle>) -> Result<Notifier, Box<dyn std::error::Error>> {
+    ///     let format = Format { magic: *b"notifier", version: 1, layout: 0 };
+    ///     let region = Region::open(region, &format)?;
+    ///     Ok(Notifier::open(region.atomic_u32(0)?, event)?)
+    /// }
+    /// ```
     pub fn open(word: SharedU32, handle: Option<Handle>) -> Result<Notifier, OpenError> {
         Ok(Notifier {
             word,
@@ -93,13 +131,34 @@ impl Notifier {
         })
     }
 
-    /// As [`open`](Notifier::open), with a handle this process owns, received in a message: what
-    /// [`try_clone_to_owned`](Notifier::try_clone_to_owned) gave the sender, `None` where it gave
-    /// none. The handle is the notifier's from here on and is closed with it.
+    /// Opens a notifier from a handle this process owns.
+    ///
+    /// Use it when the handle arrived in a message. `handle` is what
+    /// [`try_clone_to_owned`](Notifier::try_clone_to_owned) gave the sender, or `None` if it gave
+    /// nothing. The handle now belongs to the notifier and is closed with it.
     ///
     /// # Errors
     ///
-    /// [`OpenError::Io`] on Windows when `handle` is `None`.
+    /// Returns [`OpenError::Io`] on Windows if `handle` is `None`.
+    ///
+    /// # Examples
+    ///
+    /// A second notifier, built as another process would build it:
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use tutti_ipc_notify::{Notifier, channel};
+    /// use tutti_ipc_shm::{Format, Region};
+    ///
+    /// let (region, _) = Region::create(64, &Format { magic: *b"notifier", version: 1, layout: 0 })?;
+    /// let (notifier, mut listener) = channel(region.atomic_u32(0)?)?;
+    ///
+    /// let sent = notifier.try_clone_to_owned()?; // `None` except on Windows
+    /// let other = Notifier::open_owned(region.atomic_u32(0)?, sent)?;
+    /// other.notify();
+    /// assert!(!listener.wait_timeout(Duration::ZERO).timed_out());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn open_owned(word: SharedU32, handle: Option<OwnedHandle>) -> Result<Notifier, OpenError> {
         Ok(Notifier {
             word,
@@ -107,21 +166,23 @@ impl Notifier {
         })
     }
 
-    /// Returns an owned duplicate of what another process needs besides the word, to send it for
-    /// [`Notifier::open_owned`]: `None` on Linux and macOS, on Windows the event.
+    /// Returns a copy of what another process needs besides the word, to send in a message.
+    ///
+    /// The result is for [`Notifier::open_owned`]. It is `None` on Linux and macOS, where the word
+    /// is all that is needed. On Windows it is a duplicate of the event.
     ///
     /// # Errors
     ///
-    /// The system's error on Windows when it cannot duplicate the event.
+    /// Returns the system's error on Windows if it cannot duplicate the event.
     pub fn try_clone_to_owned(&self) -> io::Result<Option<OwnedHandle>> {
         self.os.try_clone_to_owned()
     }
 
-    /// Returns another notifier for the same word and [`Listener`], for another thread.
+    /// Returns another notifier for the same [`Listener`], for another thread.
     ///
     /// # Errors
     ///
-    /// The system's error on Windows when it cannot duplicate the event.
+    /// Returns the system's error on Windows if it cannot duplicate the event.
     pub fn try_clone(&self) -> io::Result<Notifier> {
         Ok(Notifier {
             word: self.word.clone(),
@@ -129,61 +190,40 @@ impl Notifier {
         })
     }
 
-    /// Returns what the child needs besides the word, to finish with [`Share::handle`] after the
-    /// spawn and send the number to the child for [`Notifier::open`]: `None` on Linux and macOS,
-    /// where the word is everything; on Windows the event, duplicated into the child's process,
-    /// where it is inheritable until it is opened.
+    /// Returns what a child process needs, besides the word, to open this notifier.
+    ///
+    /// Call it before starting the child. If it returns a [`Share`], call [`Share::handle`] after
+    /// the start and send the child the number. The child passes that number to [`Notifier::open`].
+    ///
+    /// On Linux and macOS it returns `None`, because the word is all the child needs.
     ///
     /// # Errors
     ///
-    /// [`ShareError::Io`] on Windows when the system refuses to duplicate the event.
+    /// Returns [`ShareError::Io`] on Windows if the system refuses to duplicate the event.
+    ///
+    /// # Platform-specific behavior
+    ///
+    /// On Windows the event is duplicated into the child (`DuplicateHandle`), where it is
+    /// inheritable until the child opens it.
     pub fn share(&self) -> Result<Option<Share>, ShareError> {
         Ok(self.os.share()?)
     }
 
-    /// Notifies: wakes the listener, or makes its next wait return at once.
+    /// Wakes the listener, or makes its next wait return at once.
     pub fn notify(&self) {
         protocol::notify(&self.os, &self.word);
     }
 }
 
-/// The end that waits: [`wait`](Listener::wait) blocks until the [`Notifier`] notifies, and
-/// [`wait_timeout`](Listener::wait_timeout) and [`wait_deadline`](Listener::wait_deadline) until it
-/// does or time runs out.
+/// The end that waits for the [`Notifier`].
 ///
-/// A wait takes the notification if there is one and returns at once; otherwise it sleeps in the
-/// system's own primitive, after spinning if [`set_spin`](Listener::set_spin) asks for it. A
-/// deadline already past makes no system call. A wait never allocates and never takes a lock. Use
-/// one listener per word.
+/// [`wait`](Listener::wait) has no deadline. [`wait_timeout`](Listener::wait_timeout) and
+/// [`wait_deadline`](Listener::wait_deadline) give up when time runs out. A thread that must not be
+/// late, such as an audio thread, uses one of those two.
 ///
-/// The waits take `&mut self`: the word tells one sleeper apart from none, so one thread waits at a
-/// time, and a listener shared between threads cannot be waited on.
+/// # Examples
 ///
-/// ```compile_fail,E0596
-/// fn wait_from_two_threads(listener: &tutti_ipc_notify::Listener) {
-///     std::thread::scope(|scope| {
-///         scope.spawn(|| listener.wait());
-///         scope.spawn(|| listener.wait());
-///     });
-/// }
-/// ```
-///
-/// Nothing reports a dead peer: a wait on a killed peer's notifier ends at its deadline, and
-/// [`wait`](Listener::wait), which has none, ends only when another notifier of the word notifies
-/// (one from [`try_notifier`](Listener::try_notifier), for a thread that sees the peer die).
-///
-/// What the system provides:
-///
-/// - Linux: `futex(2)` on the word, without `FUTEX_PRIVATE_FLAG`.
-/// - macOS 15 and later: `os_sync_wait_on_address_with_timeout` and `os_sync_wake_by_address_any`
-///   on the word, with `OS_SYNC_WAIT_ON_ADDRESS_SHARED`.
-/// - Windows: an auto-reset event, duplicated into the child's process (each end holds its own
-///   handle to it). A timeout is a high-resolution waitable timer. Before Windows 10 version 1803, which
-///   has none, a timed-out wait returns when the system timer next ticks (15.6 ms by default).
-///
-/// Unlike `tutti-rt-notify`'s `Listener::notified()`, which is a future, these methods block the
-/// thread: they are for a thread that may wait (a host's audio thread waiting a bounded time for
-/// another process), not for an executor.
+/// Two notifications before a wait are one wake:
 ///
 /// ```
 /// use std::time::Duration;
@@ -198,6 +238,44 @@ impl Notifier {
 /// assert!(listener.wait_timeout(Duration::ZERO).timed_out(), "and it was consumed");
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+///
+/// # One waiting thread
+///
+/// A word has one listener, and the waits take `&mut self`. The word can record one sleeper or
+/// none, so two threads cannot wait on a shared listener:
+///
+/// ```compile_fail,E0596
+/// fn wait_from_two_threads(listener: &tutti_ipc_notify::Listener) {
+///     std::thread::scope(|scope| {
+///         scope.spawn(|| listener.wait());
+///         scope.spawn(|| listener.wait());
+///     });
+/// }
+/// ```
+///
+/// # If the other process dies
+///
+/// Nothing reports it. A timed wait ends at its deadline. [`wait`](Listener::wait) has none, and
+/// ends only when some notifier of the word notifies. A thread that sees the other process exit can
+/// do that, with a notifier from [`try_notifier`](Listener::try_notifier).
+///
+/// # Cost
+///
+/// A wait that finds a notification takes it and returns at once. Otherwise it sleeps in the
+/// system, after spinning if [`set_spin`](Listener::set_spin) asked for that. A wait never
+/// allocates and never takes a lock. A deadline already past makes no system call.
+///
+/// The methods block the calling thread. They are not for an `async` executor.
+///
+/// # Platform-specific behavior
+///
+/// * Linux: `futex(2)` on the word, without `FUTEX_PRIVATE_FLAG`.
+/// * macOS 15 and later: `os_sync_wait_on_address_with_timeout` and `os_sync_wake_by_address_any`
+///   on the word, with `OS_SYNC_WAIT_ON_ADDRESS_SHARED`.
+/// * Windows: an auto-reset event, duplicated into the child's process; each end has its own handle
+///   to it. A timeout is a high-resolution waitable timer (`CreateWaitableTimerExW`). Windows
+///   before 10 version 1803 has no such timer, and there a timed-out wait returns at the next tick
+///   of the system timer (15.6 ms by default).
 #[derive(Debug)]
 pub struct Listener {
     word: SharedU32,
@@ -207,17 +285,21 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// Opens the listener a parent created over `word` (the same word of the same region), with the
-    /// [`Handle`] its [`share`](Listener::share) gave (`None` where it gave none). The word keeps the state the
-    /// parent left.
+    /// Opens, in a child process, the listener its parent shared.
     ///
-    /// The handle is taken: it is the listener's from here on and is closed with it, so it opens
+    /// `word` is the same word of the same region. `handle` is the number [`Share::handle`]
+    /// returned for [`share`](Listener::share), or `None` if `share` returned nothing. The word
+    /// keeps the state the parent left.
+    ///
+    /// The handle is taken: it now belongs to the listener and is closed with it, so it opens only
     /// once. Open it before this process starts a child of its own.
+    ///
+    /// See [`Notifier::open`] for an example of the same steps.
     ///
     /// # Errors
     ///
-    /// [`OpenError::Io`] on Windows when `handle` is `None`, was not given to this process or was
-    /// taken already.
+    /// Returns [`OpenError::Io`] on Windows if `handle` is `None`, was not given to this process or
+    /// was taken already.
     pub fn open(word: SharedU32, handle: Option<Handle>) -> Result<Listener, OpenError> {
         Ok(Listener {
             word,
@@ -226,13 +308,17 @@ impl Listener {
         })
     }
 
-    /// As [`open`](Listener::open), with a handle this process owns, received in a message: what
-    /// [`try_clone_to_owned`](Listener::try_clone_to_owned) gave the sender, `None` where it gave
-    /// none. The handle is the listener's from here on and is closed with it.
+    /// Opens a listener from a handle this process owns.
+    ///
+    /// Use it when the handle arrived in a message. `handle` is what
+    /// [`try_clone_to_owned`](Listener::try_clone_to_owned) gave the sender, or `None` if it gave
+    /// nothing. The handle now belongs to the listener and is closed with it.
+    ///
+    /// See [`Notifier::open_owned`] for an example of the same steps.
     ///
     /// # Errors
     ///
-    /// [`OpenError::Io`] on Windows when `handle` is `None`.
+    /// Returns [`OpenError::Io`] on Windows if `handle` is `None`.
     pub fn open_owned(word: SharedU32, handle: Option<OwnedHandle>) -> Result<Listener, OpenError> {
         Ok(Listener {
             word,
@@ -241,22 +327,25 @@ impl Listener {
         })
     }
 
-    /// Returns an owned duplicate of what another process needs besides the word, to send it for
-    /// [`Listener::open_owned`]: `None` on Linux and macOS, on Windows the event.
+    /// Returns a copy of what another process needs besides the word, to send in a message.
+    ///
+    /// The result is for [`Listener::open_owned`]. It is `None` on Linux and macOS, and a duplicate
+    /// of the event on Windows.
     ///
     /// # Errors
     ///
-    /// The system's error on Windows when it cannot duplicate the event.
+    /// Returns the system's error on Windows if it cannot duplicate the event.
     pub fn try_clone_to_owned(&self) -> io::Result<Option<OwnedHandle>> {
         self.os.try_clone_to_owned()
     }
 
-    /// Returns a notifier of this listener's own word, for a thread of this process that must end
-    /// this listener's wait.
+    /// Returns a notifier for this listener's own word.
+    ///
+    /// Use it for a thread of this process that must be able to end this listener's wait.
     ///
     /// # Errors
     ///
-    /// The system's error on Windows when it cannot duplicate the event.
+    /// Returns the system's error on Windows if it cannot duplicate the event.
     pub fn try_notifier(&self) -> io::Result<Notifier> {
         Ok(Notifier {
             word: self.word.clone(),
@@ -264,35 +353,70 @@ impl Listener {
         })
     }
 
+    /// Returns what a child process needs, besides the word, to open this listener.
+    ///
     /// As [`Notifier::share`], for the listener's end.
     ///
     /// # Errors
     ///
-    /// [`ShareError::Io`] on Windows when the system refuses to duplicate the event.
+    /// Returns [`ShareError::Io`] on Windows if the system refuses to duplicate the event.
     pub fn share(&self) -> Result<Option<Share>, ShareError> {
         Ok(self.os.share()?)
     }
 
-    /// Sets how long a wait that finds no notification spins before it sleeps. The default is
-    /// zero: it sleeps at once.
+    /// Sets how long a wait spins before it sleeps.
     ///
-    /// A spinning wait watches the word and returns as soon as the notification lands, without the
-    /// system calls of a sleep and a wake and without the delay of waking a sleeping thread. In
-    /// exchange it keeps a core busy for up to `dur` in every wait that has to wait, whether or not
-    /// a notification comes. It is for a reply expected within microseconds; after `dur` the wait
-    /// sleeps as usual. It never spins past a wait's deadline.
+    /// To *spin* is to check the word over and over without sleeping. The default is zero: the wait
+    /// sleeps at once. A spinning wait returns as soon as the notification arrives, without the
+    /// system calls and the delay of waking a sleeping thread. Use it when a reply is expected
+    /// within microseconds.
+    ///
+    /// The price is a CPU core that stays busy for up to `dur` in every wait that has to wait,
+    /// whether or not a notification comes. After `dur` the wait sleeps as usual. It never spins
+    /// past a wait's deadline.
+    ///
+    /// # Real-time threads
     ///
     /// Take care on a thread with a real-time priority. While it spins, no thread of lower priority
-    /// runs on its core, and if the notifying thread is one of them on the same core, the
-    /// notification cannot come until the spin ends: every such wait then costs the whole of
-    /// `dur`. Keep `dur` short, or zero, unless the two sides run on different cores.
+    /// runs on its core. If the notifying thread is one of those, the notification cannot come
+    /// until the spin ends, and every such wait costs all of `dur`. Keep `dur` short, or zero,
+    /// unless the two sides run on different cores.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use tutti_ipc_notify::channel;
+    /// use tutti_ipc_shm::{Format, Region};
+    ///
+    /// let (region, _) = Region::create(64, &Format { magic: *b"notifier", version: 1, layout: 0 })?;
+    /// let (notifier, mut listener) = channel(region.atomic_u32(0)?)?;
+    /// listener.set_spin(Duration::from_micros(20));
+    /// notifier.notify();
+    /// assert!(!listener.wait_timeout(Duration::from_millis(5)).timed_out());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn set_spin(&mut self, dur: Duration) {
         self.spin = dur;
     }
 
-    /// Waits for a notification with no deadline, as
-    /// [`Condvar::wait`](std::sync::Condvar::wait) does, but never returns spuriously. A
-    /// notification consumed here is visible with everything the notifier wrote before it.
+    /// Waits for a notification, with no deadline.
+    ///
+    /// It is like [`Condvar::wait`](std::sync::Condvar::wait), but it never returns without a
+    /// notification. Everything the notifier wrote before it notified is visible once this returns.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tutti_ipc_notify::channel;
+    /// use tutti_ipc_shm::{Format, Region};
+    ///
+    /// let (region, _) = Region::create(64, &Format { magic: *b"notifier", version: 1, layout: 0 })?;
+    /// let (notifier, mut listener) = channel(region.atomic_u32(0)?)?;
+    /// notifier.notify();
+    /// listener.wait(); // returns at once
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn wait(&mut self) {
         // The clock closure never reports the end, so this returns only by a notification.
         let _ = protocol::wait(
@@ -303,11 +427,28 @@ impl Listener {
         );
     }
 
-    /// Waits for a notification for at most `dur`, as
-    /// [`Condvar::wait_timeout`](std::sync::Condvar::wait_timeout) does. A notification consumed
-    /// here is visible with everything the notifier wrote before it.
+    /// Waits for a notification for at most `dur`.
     ///
-    /// A `dur` of zero takes a notification if there is one and returns at once, with no system call.
+    /// It is like [`Condvar::wait_timeout`](std::sync::Condvar::wait_timeout). Everything the
+    /// notifier wrote before it notified is visible once a notification is taken.
+    ///
+    /// A `dur` of zero takes a notification if there is one and returns at once, with no system
+    /// call. A `dur` too long to add to the current [`Instant`] waits with no deadline.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use tutti_ipc_notify::channel;
+    /// use tutti_ipc_shm::{Format, Region};
+    ///
+    /// let (region, _) = Region::create(64, &Format { magic: *b"notifier", version: 1, layout: 0 })?;
+    /// let (notifier, mut listener) = channel(region.atomic_u32(0)?)?;
+    /// assert!(listener.wait_timeout(Duration::from_millis(1)).timed_out());
+    /// notifier.notify();
+    /// assert!(!listener.wait_timeout(Duration::from_millis(1)).timed_out());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn wait_timeout(&mut self, dur: Duration) -> WaitTimeoutResult {
         match Instant::now().checked_add(dur) {
             Some(deadline) => self.wait_deadline(deadline),
@@ -319,8 +460,26 @@ impl Listener {
         }
     }
 
-    /// Waits for a notification until `deadline`. A deadline already past takes a notification if
-    /// there is one and returns at once, with no system call: it is the non-blocking form.
+    /// Waits for a notification until `deadline`.
+    ///
+    /// A deadline already past takes a notification if there is one and returns at once, with no
+    /// system call. This is how to check without waiting.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Instant;
+    /// use tutti_ipc_notify::channel;
+    /// use tutti_ipc_shm::{Format, Region};
+    ///
+    /// let (region, _) = Region::create(64, &Format { magic: *b"notifier", version: 1, layout: 0 })?;
+    /// let (notifier, mut listener) = channel(region.atomic_u32(0)?)?;
+    /// let now = Instant::now();
+    /// assert!(listener.wait_deadline(now).timed_out());
+    /// notifier.notify();
+    /// assert!(!listener.wait_deadline(now).timed_out());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn wait_deadline(&mut self, deadline: Instant) -> WaitTimeoutResult {
         let remaining = || {
             deadline

@@ -10,28 +10,28 @@
 //!
 //! What each model catches, by the change that makes it fail:
 //!
-//! - `a_notification_wakes_a_parked_waiter`: a `notify` that stores `NOTIFIED` and loads the old state in two
-//!   steps instead of one `swap` (a waiter that parks between them is never woken: deadlock); a
-//!   `notify` that skips `unpark` when the old state was `PARKED`; a `wait` that sleeps without first
-//!   announcing `PARKED`.
-//! - `a_consumed_notification_publishes_what_came_before_it`: `Release` weakened to `Relaxed` in `notify`'s
-//!   swap; `Acquire` weakened to `Relaxed` in `take` (a notification found on the way in or after a
-//!   sleep), in both swaps after an announcement that found `NOTIFIED`, or in the withdrawing swap: the
-//!   waiter returns `Woken` and reads the old payload. So does a spin that returns `Woken` on its
-//!   `Relaxed` load without `take`.
-//! - `a_notification_is_delivered_exactly_once`: a withdrawal that is a plain `store(IDLE)` instead of a
-//!   swap that is looked at (a notification that landed first is swallowed: neither wait returns `Woken`), and a
-//!   `take` that does not clear the word (the notification wakes twice).
-//! - `notifications_are_never_lost_and_never_invented`: a `notify` that counts instead of setting a level
-//!   (more wakes than notifications); a wait that leaves `NOTIFIED` set after `Woken` (a later wait wakes for
-//!   a notification that was already consumed).
+//! - `a_notification_wakes_a_parked_waiter`: a `notify` that stores `NOTIFIED` and loads the old
+//!   state in two steps instead of one `swap` (a waiter that parks between them is never woken:
+//!   deadlock); a `notify` that skips `unpark` when the old state was `PARKED`; a `wait` that
+//!   sleeps without first announcing `PARKED`.
+//! - `a_consumed_notification_publishes_what_came_before_it`: `Release` weakened to `Relaxed` in
+//!   `notify`'s swap; `Acquire` weakened to `Relaxed` in `take` (a notification found on the way in
+//!   or after a sleep), in both swaps after an announcement that found `NOTIFIED`, or in the
+//!   withdrawing swap: the waiter returns `Woken` and reads the old payload. So does a spin that
+//!   returns `Woken` on its `Relaxed` load without `take`.
+//! - `a_notification_is_delivered_exactly_once`: a withdrawal that is a plain `store(IDLE)` instead
+//!   of a swap that is looked at (a notification that landed first is swallowed: neither wait
+//!   returns `Woken`), and a `take` that does not clear the word (the notification wakes twice).
+//! - `notifications_are_never_lost_and_never_invented`: a `notify` that counts instead of setting a
+//!   level (more wakes than notifications); a wait that leaves `NOTIFIED` set after `Woken` (a
+//!   later wait wakes for a notification that was already consumed).
 //! - `two_notifiers_reach_the_one_waiter`: two threads with a notifier each, as
 //!   `Notifier::try_clone` gives. A wait that consumes the later notification but misses what the
 //!   earlier notifier wrote (a `swap` in `notify` that is not a read-modify-write, or is weakened
 //!   from `Release`) ends with the waiter asleep for good: deadlock, or a stale read.
 //!
-//! The models of one notifier run with no spin and with one turn, so a notification can land before,
-//! during and after it.
+//! The models of one notifier run with no spin and with one turn, so a notification can land
+//! before, during and after it.
 
 use std::time::Duration;
 
@@ -89,10 +89,12 @@ fn spins(turns: u32) -> impl FnMut() -> bool {
     }
 }
 
-/// The spins each model of one notifier runs with: none and one turn. A second turn repeats the first.
+/// The spins each model of one notifier runs with: none and one turn. A second turn repeats the
+/// first.
 const SPINS: [u32; 2] = [0, 1];
 
-/// A clock that allows `parks` sleeps and then reports the deadline passed. A spin takes one more reading, after it.
+/// A clock that allows `parks` sleeps and then reports the deadline passed. A spin takes one more
+/// reading, after it.
 fn allow(parks: u32) -> impl FnMut() -> Option<Duration> {
     let mut left = parks;
     move || {
