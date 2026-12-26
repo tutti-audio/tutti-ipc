@@ -9,9 +9,11 @@ use std::sync::{Arc, OnceLock};
 
 use crate::sys;
 
-/// A group of threads that macOS schedules together, of this process or opened from another.
+/// A set of threads that macOS schedules together.
 ///
-/// A clone is the same workgroup.
+/// It is this process's own, or one opened from another process. A clone is the same workgroup.
+///
+/// See [`of_device`](Workgroup::of_device) and [`open`](Workgroup::open) for examples.
 #[derive(Clone)]
 pub struct Workgroup(Arc<Inner>);
 
@@ -22,34 +24,83 @@ struct Inner {
 }
 
 impl Workgroup {
-    /// Returns the workgroup of the audio device with the Core Audio id `device` (an `AudioObjectID`).
+    /// Returns the workgroup of the audio device with the Core Audio id `device` (an
+    /// `AudioObjectID`).
     ///
-    /// It is the one this process plays on the device in: another process gets a workgroup of its own.
+    /// It is the one this process plays on the device in. Another process that asks the same device
+    /// gets a workgroup of its own.
     ///
     /// # Errors
     ///
-    /// There is no such device, or it has no workgroup.
+    /// Returns an error if there is no such device, or it has no workgroup.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[cfg(target_os = "macos")]
+    /// # fn example(device: u32) -> std::io::Result<()> {
+    /// use tutti_ipc_workgroup::Workgroup;
+    ///
+    /// let workgroup = Workgroup::of_device(device)?;
+    /// let name = workgroup.name()?; // send this to the child
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
+    /// ```
     pub fn of_device(device: u32) -> io::Result<Workgroup> {
         sys::Workgroup::of_device(device).map(Workgroup::new)
     }
 
-    /// Makes a `Workgroup` of an `os_workgroup_t` of your own, such as the one an audio unit gives.
+    /// Creates a `Workgroup` from an `os_workgroup_t` of your own, such as the one an audio unit
+    /// gives.
+    ///
+    /// [`of_device`](Workgroup::of_device) does this safely for an audio device.
     ///
     /// # Safety
     ///
-    /// `object` is a live `os_workgroup_t`, and a reference to it that you own passes to the `Workgroup`, which
-    /// releases it.
+    /// The caller must ensure that:
+    ///
+    /// * `object` is a live `os_workgroup_t`;
+    /// * the caller owns a reference to it, and gives that reference to the `Workgroup`, which
+    ///   releases it.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[cfg(target_os = "macos")]
+    /// # fn example(object: std::ptr::NonNull<std::ffi::c_void>) {
+    /// use tutti_ipc_workgroup::Workgroup;
+    ///
+    /// // SAFETY: `object` is a live workgroup, and we own the reference we pass on.
+    /// let workgroup = unsafe { Workgroup::from_raw(object) };
+    /// # }
+    /// # fn main() {}
+    /// ```
     #[allow(unsafe_code)]
     pub unsafe fn from_raw(object: NonNull<c_void>) -> Workgroup {
         // SAFETY: the caller's promise.
         Workgroup::new(unsafe { sys::Workgroup::from_raw(object) })
     }
 
-    /// Opens the workgroup another process [named](Workgroup::name).
+    /// Opens the workgroup that another process [named](Workgroup::name).
     ///
     /// # Errors
     ///
-    /// No running process has named a workgroup so, or this process may not look it up.
+    /// Returns an error if no running process has given a workgroup that name, or this process may
+    /// not look it up, or `name` contains a NUL byte.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[cfg(target_os = "macos")]
+    /// # fn example(name: &str) -> std::io::Result<()> {
+    /// use tutti_ipc_workgroup::Workgroup;
+    ///
+    /// let workgroup = Workgroup::open(name)?;
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
+    /// ```
     pub fn open(name: &str) -> io::Result<Workgroup> {
         sys::Workgroup::look_up(name).map(Workgroup::new)
     }
@@ -63,13 +114,16 @@ impl Workgroup {
 
     /// Returns a name by which other processes can [open](Workgroup::open) this workgroup.
     ///
-    /// The first call registers it with the system, which keeps the name until this process ends. Later calls, also on
-    /// a clone, return the same name. Any process of the same user can open it, and gets nothing from it but a place in
-    /// the workgroup.
+    /// The first call registers the name with the system, which keeps it until this process ends.
+    /// Later calls, also on a clone, return the same name. Any process of the same user can open
+    /// it, and gets nothing from it but a place in the workgroup.
+    ///
+    /// See [`of_device`](Workgroup::of_device) for an example.
     ///
     /// # Errors
     ///
-    /// The system refuses to register a name, as it can for an app in a sandbox.
+    /// Returns an error if the system refuses to register a name, as it can for an app in a
+    /// sandbox.
     pub fn name(&self) -> io::Result<&str> {
         /// The number of the next name.
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -85,15 +139,19 @@ impl Workgroup {
         Ok(name.get_or_init(|| new))
     }
 
-    /// Puts the calling thread in the workgroup, until the returned guard is dropped.
+    /// Puts the calling thread in the workgroup until the returned guard is dropped.
     ///
-    /// A thread is in one workgroup at a time. This does not allocate, and neither does the drop.
+    /// A thread is in one workgroup at a time. Neither this call nor the drop allocates memory.
+    ///
+    /// See the [crate examples](crate#examples) for a child that joins.
     ///
     /// # Errors
     ///
-    /// - The thread is in a workgroup already.
-    /// - The workgroup has ended, as an audio device's does when the device is unplugged.
-    /// - The thread has no time constraint, on a system that asks for one.
+    /// Returns an error if:
+    ///
+    /// * the thread is in a workgroup already;
+    /// * the workgroup has ended, as an audio device's does when the device is unplugged;
+    /// * the thread has no time constraint, on a system that asks for one.
     pub fn join(&self) -> io::Result<Joined<'_>> {
         let token = self.0.object.join()?;
         Ok(Joined {
@@ -114,7 +172,8 @@ impl fmt::Debug for Workgroup {
 
 /// The calling thread's place in a [`Workgroup`]. The thread leaves when this is dropped.
 ///
-/// Drop it before the thread ends: the system does not allow a thread to end in a workgroup.
+/// Drop it before the thread ends: the system does not allow a thread to end while in a workgroup.
+/// It cannot be sent to another thread, because only the thread that joined can leave.
 #[must_use = "the thread leaves the workgroup when this is dropped"]
 pub struct Joined<'a> {
     workgroup: &'a Workgroup,

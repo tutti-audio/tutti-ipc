@@ -1,5 +1,5 @@
-//! The system's calls: `os/workgroup.h`, the bootstrap server that finds a port by its name, and Core Audio's workgroup
-//! of a device.
+//! The system's calls: `os/workgroup.h`, the bootstrap server that finds a port by its name, and
+//! Core Audio's workgroup of a device.
 
 #![allow(unsafe_code)]
 
@@ -127,8 +127,8 @@ impl Workgroup {
         }
     }
 
-    /// Takes the calling thread out again. `token` is of this thread's join of this workgroup, which
-    /// [`Joined`](crate::Joined) sees to.
+    /// Takes the calling thread out again. `token` is of this thread's join of this workgroup,
+    /// which [`Joined`](crate::Joined) sees to.
     pub(crate) fn leave(&self, token: &mut JoinToken) {
         // SAFETY: a live workgroup and the token its join wrote, on the same thread, once.
         unsafe { os_workgroup_leave(self.0.as_ptr(), token) };
@@ -168,7 +168,8 @@ fn bootstrap_result(call: &str, result: kern_return_t) -> io::Result<()> {
     )))
 }
 
-/// A Core Audio status as it is documented: four characters where it is made of them, else the number.
+/// A Core Audio status as it is documented: four characters where it is made of them, else the
+/// number.
 fn four_characters(status: i32) -> String {
     let bytes = status.to_be_bytes();
     if bytes.iter().all(|byte| byte.is_ascii_graphic()) {

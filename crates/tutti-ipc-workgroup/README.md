@@ -1,49 +1,41 @@
 # tutti-ipc-workgroup
 
-macOS workgroups between a parent and a child process.
+[![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](../../Cargo.toml)
 
-macOS schedules the threads that work on one audio buffer together when they are in the same
-workgroup. A thread that works for a buffer and is in none may run late, however little it has to do.
+On macOS, let a second process's audio threads keep time with your audio device.
 
-The threads of a process join the workgroup of the audio device it plays on. That workgroup belongs to
-the process: a child that asks the same device gets another one. So the parent takes its device's
-workgroup and sends the child its name, which is a string. The child opens it, and each of its threads
-that works for a buffer joins.
+A program may run a plugin that might crash in a second process. macOS may run that process's threads late unless they join the program's *audio workgroup*, the set of threads that work on the same sound.
 
-## Examples
+- Take the workgroup of an audio device.
+- Send its name to another process.
+- Have that process's threads join it.
 
-In the parent, which plays on `device`:
+## Example
 
-```rust,no_run
-use tutti_ipc_workgroup::Workgroup;
-
-# fn example(device: u32, send: impl Fn(&str)) -> std::io::Result<()> {
-let workgroup = Workgroup::of_device(device)?;
-send(workgroup.name()?);
-# Ok(())
-# }
+```toml
+[dependencies]
+tutti-ipc-workgroup = { git = "https://github.com/tutti-audio/tutti-ipc" }
 ```
 
-In the child, on the thread that works for each buffer:
+The child process runs this with the name its parent sent:
 
 ```rust,no_run
-use tutti_ipc_workgroup::Workgroup;
+fn join_and_work(name: &str) -> std::io::Result<()> {
+    let workgroup = tutti_ipc_workgroup::Workgroup::open(name)?;
+    let joined = workgroup.join()?;
+    // ... make sound ...
+    drop(joined);
+    Ok(())
+}
 
-# fn example(name: &str) -> std::io::Result<()> {
-let workgroup = Workgroup::open(name)?;
-let joined = workgroup.join()?;
-// ... work for buffers ...
-drop(joined);
-# Ok(())
-# }
+fn main() {}
 ```
 
-## Which threads
+It is for macOS 15 and later and is empty on other systems. It needs Rust 1.100 or later. `cargo doc --open -p tutti-ipc-workgroup --target aarch64-apple-darwin` shows the parent's side. The crate is part of [tutti-ipc](../..).
 
-Only threads whose work for a buffer the audio device's thread waits for belong in its workgroup. Give
-such a thread a time constraint (`THREAD_TIME_CONSTRAINT_POLICY`) first: some versions of macOS refuse
-one without.
+## License
 
-## Other systems
+Licensed under either of [Apache License, Version 2.0](../../LICENSE-APACHE) or [MIT license](../../LICENSE-MIT) at your option.
 
-The crate is empty on every system but macOS.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in these crates by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
