@@ -15,12 +15,29 @@ pub const MAX_HANDLES: usize = 16;
 
 const HEAD: usize = 8;
 
-/// Makes a channel: the parent's sender and receiver, and the child's end to share with the child
-/// it spawns. `max_len` is the longest message the parent's receiver takes.
+/// Creates a channel: the parent's sender and receiver, and the end to give to a child.
+///
+/// `max_len` is the longest message, in bytes, that the parent's receiver accepts.
 ///
 /// # Errors
 ///
-/// When the system refuses the sockets or pipes.
+/// Returns the system's error if it refuses the sockets or pipes.
+///
+/// # Examples
+///
+/// With no child to take the other end, both ways are disconnected. This runs in one process:
+///
+/// ```
+/// use tutti_ipc_channel::{RecvError, SendError, channel};
+///
+/// let (mut sender, mut receiver, child_end) = channel(1024)?;
+/// drop(child_end);
+///
+/// assert!(matches!(sender.send(b"anyone?"), Err(SendError::Disconnected)));
+/// let mut message = Vec::new();
+/// assert!(matches!(receiver.recv(&mut message), Err(RecvError::Disconnected)));
+/// # Ok::<(), std::io::Error>(())
+/// ```
 pub fn channel(max_len: usize) -> io::Result<(HandleSender, Receiver, ChildEnd)> {
     let (writer, reader, child) = sys::pair()?;
     Ok((
@@ -30,15 +47,29 @@ pub fn channel(max_len: usize) -> io::Result<(HandleSender, Receiver, ChildEnd)>
     ))
 }
 
-/// Opens the child's end from the [`Handles`] the parent sent. `max_len` is the longest message
-/// the receiver takes.
+/// Opens, in a child process, its end of the channel.
 ///
-/// Call it once, in the child the handles were made for, before the child starts any process. It
-/// takes the handles: they close when the sender and the receiver are dropped.
+/// `handles` are the numbers the parent sent. `max_len` is the longest message, in bytes, that the
+/// receiver accepts.
+///
+/// Call it once, in the child the numbers were made for, before the child starts any process. It
+/// takes the handles: they are closed when the sender and the receiver are dropped.
 ///
 /// # Errors
 ///
-/// When the numbers are not the channel's handles in this process, or were opened already.
+/// Returns an error if the numbers are not the channel's handles in this process, or were opened
+/// already.
+///
+/// # Examples
+///
+/// ```no_run
+/// use tutti_ipc_channel::{Handles, open};
+///
+/// let mut line = String::new();
+/// std::io::stdin().read_line(&mut line)?;
+/// let (sender, receiver) = open(line.trim().parse::<Handles>()?, 1 << 20)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn open(handles: Handles, max_len: usize) -> io::Result<(Sender, HandleReceiver)> {
     let (writer, reader) = sys::open(handles.read, handles.write)?;
     Ok((
@@ -47,30 +78,58 @@ pub fn open(handles: Handles, max_len: usize) -> io::Result<(Sender, HandleRecei
     ))
 }
 
-/// The parent's sender: bytes, and handles for the child.
+/// The parent's sender. It sends bytes, and can send handles with them.
+///
+/// See [`send`](HandleSender::send) for an example.
 #[derive(Debug)]
 pub struct HandleSender(Out);
 
 impl HandleSender {
-    /// Sends one message, blocking until it is written.
+    /// Sends one message, waiting until it is written.
     ///
     /// # Errors
     ///
-    /// See [`SendError`].
+    /// Returns a [`SendError`]; its variants list the cases.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tutti_ipc_channel::{HandleSender, SendError};
+    ///
+    /// fn greet(sender: &mut HandleSender) -> Result<(), SendError> {
+    ///     sender.send(b"load kick.wav")?;
+    ///     sender.send(b"play") // arrives second
+    /// }
+    /// ```
     pub fn send(&mut self, message: &[u8]) -> Result<(), SendError> {
         self.0.send(message, &[])
     }
 
-    /// Sends one message with `handles`, which arrive as handles of the child's own with exactly
-    /// this message, such as those of
-    /// a [`PeerHandles`](https://docs.rs/tutti-ipc-exchange). The caller keeps
-    /// its handles and may drop them once this returns.
+    /// Sends one message with `handles`, waiting until it is written.
     ///
-    /// On Windows, call it after [`Share::handles`](crate::Share::handles), which names the child.
+    /// They arrive with exactly this message, as handles of the child's own. An example is the
+    /// handles that `tutti-ipc-exchange` gives for a second exchange. You keep yours, and may drop
+    /// them once this returns.
     ///
     /// # Errors
     ///
-    /// See [`SendError`].
+    /// Returns a [`SendError`]; its variants list the cases.
+    ///
+    /// # Platform-specific behavior
+    ///
+    /// On Unix the handles travel as `SCM_RIGHTS`. On Windows they are duplicated into the child
+    /// (`DuplicateHandle`), so call this after [`Share::handles`](crate::Share::handles), which
+    /// says which process the child is.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tutti_ipc_channel::{HandleSender, OwnedHandle, SendError};
+    ///
+    /// fn hand_over(sender: &mut HandleSender, file: OwnedHandle) -> Result<(), SendError> {
+    ///     sender.send_with_handles(b"your input file", &[file])
+    /// }
+    /// ```
     pub fn send_with_handles(
         &mut self,
         message: &[u8],
@@ -80,77 +139,147 @@ impl HandleSender {
     }
 }
 
-/// The child's sender: bytes only.
+/// The child's sender. It sends bytes only.
+///
+/// See [`send`](Sender::send) for an example.
 #[derive(Debug)]
 pub struct Sender(Out);
 
 impl Sender {
-    /// Sends one message, blocking until it is written.
+    /// Sends one message, waiting until it is written.
     ///
     /// # Errors
     ///
-    /// See [`SendError`].
+    /// Returns a [`SendError`]; its variants list the cases.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tutti_ipc_channel::{SendError, Sender};
+    ///
+    /// fn report(sender: &mut Sender) -> Result<(), SendError> {
+    ///     sender.send(b"loaded")
+    /// }
+    /// ```
     pub fn send(&mut self, message: &[u8]) -> Result<(), SendError> {
         self.0.send(message, &[])
     }
 }
 
-/// The parent's receiver: bytes only.
+/// The parent's receiver. It receives bytes only.
+///
+/// See [`recv`](Receiver::recv) for an example.
 #[derive(Debug)]
 pub struct Receiver(In);
 
 impl Receiver {
-    /// Blocks for one message and puts its bytes in `message`, replacing what is there and
-    /// reusing its allocation. On an error `message` is left empty.
+    /// Waits for one message and puts its bytes in `message`.
+    ///
+    /// What was in `message` is replaced, and its allocation is reused. On an error `message` is
+    /// left empty.
     ///
     /// # Errors
     ///
-    /// See [`RecvError`].
+    /// Returns a [`RecvError`]; its variants list the cases.
+    ///
+    /// # Examples
+    ///
+    /// Receive until the child is gone:
+    ///
+    /// ```no_run
+    /// use tutti_ipc_channel::{RecvError, Receiver};
+    ///
+    /// fn read_all(receiver: &mut Receiver) -> Result<(), RecvError> {
+    ///     let mut message = Vec::new();
+    ///     loop {
+    ///         match receiver.recv(&mut message) {
+    ///             Ok(()) => println!("{} bytes", message.len()),
+    ///             Err(RecvError::Disconnected) => return Ok(()),
+    ///             Err(error) => return Err(error),
+    ///         }
+    ///     }
+    /// }
+    /// ```
     pub fn recv(&mut self, message: &mut Vec<u8>) -> Result<(), RecvError> {
         self.0.recv(message, 0).map(drop)
     }
 
-    /// A handle that ends this side's waits from another thread.
+    /// Returns a handle that ends this side's waits from another thread.
+    ///
+    /// See [`ShutdownHandle`] for an example.
     #[must_use]
     pub fn shutdown_handle(&self) -> ShutdownHandle {
         ShutdownHandle(self.0.reader.stop())
     }
 }
 
-/// The child's receiver: bytes and the handles sent with them.
+/// The child's receiver. It receives bytes, and the handles sent with them.
+///
+/// See [`recv`](HandleReceiver::recv) for an example.
 #[derive(Debug)]
 pub struct HandleReceiver(In);
 
 impl HandleReceiver {
-    /// Blocks for one message, puts its bytes in `message` as [`Receiver::recv`] does, and returns
-    /// the handles sent with it, in the order they were sent. They are not inherited by processes
-    /// this one starts.
+    /// Waits for one message, puts its bytes in `message` and returns its handles.
+    ///
+    /// `message` is treated as by [`Receiver::recv`]. The handles are in the order they were sent,
+    /// and processes this one starts do not inherit them.
     ///
     /// # Errors
     ///
-    /// See [`RecvError`].
+    /// Returns a [`RecvError`]; its variants list the cases.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tutti_ipc_channel::{HandleReceiver, RecvError};
+    ///
+    /// fn next(receiver: &mut HandleReceiver) -> Result<(), RecvError> {
+    ///     let mut message = Vec::new();
+    ///     let handles = receiver.recv(&mut message)?;
+    ///     println!("{} bytes and {} handles", message.len(), handles.len());
+    ///     Ok(())
+    /// }
+    /// ```
     pub fn recv(&mut self, message: &mut Vec<u8>) -> Result<Vec<OwnedHandle>, RecvError> {
         self.0.recv(message, MAX_HANDLES)
     }
 
-    /// A handle that ends this side's waits from another thread.
+    /// Returns a handle that ends this side's waits from another thread.
+    ///
+    /// See [`ShutdownHandle`] for an example.
     #[must_use]
     pub fn shutdown_handle(&self) -> ShutdownHandle {
         ShutdownHandle(self.0.reader.stop())
     }
 }
 
-/// Ends one side's `send` and `recv`, also those blocked in other threads.
+/// Ends one side's `send` and `recv`, also those waiting in other threads.
 ///
-/// It does not keep the channel open.
+/// Use it for a child that has hung or is about to be killed. It does not keep the channel open.
+///
+/// # Examples
+///
+/// ```
+/// use tutti_ipc_channel::{RecvError, channel};
+///
+/// let (_sender, mut receiver, _child_end) = channel(1024)?;
+/// let shutdown = receiver.shutdown_handle();
+/// let thread = std::thread::spawn(move || receiver.recv(&mut Vec::new()));
+/// shutdown.shutdown();
+/// assert!(matches!(thread.join().unwrap(), Err(RecvError::Disconnected)));
+/// # Ok::<(), std::io::Error>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct ShutdownHandle(sys::Stop);
 
 impl ShutdownHandle {
-    /// Shuts this side down, both directions. A blocked `recv` or `send` returns, and later ones
-    /// do not wait: they end in `Disconnected` (a `recv` that had part of a message, in
-    /// [`Truncated`](RecvError::Truncated)). What was not yet received may be lost. Whether the
-    /// peer sees it before the sender and receiver are dropped depends on the system.
+    /// Shuts this side down, in both directions.
+    ///
+    /// A waiting `recv` or `send` returns, and later ones do not wait. They return `Disconnected`,
+    /// except that a `recv` that had part of a message returns [`Truncated`](RecvError::Truncated).
+    /// What was not yet received may be lost. Whether the other side notices before this side's
+    /// sender and receiver are dropped depends on the system.
     pub fn shutdown(&self) {
         self.0.stop();
     }

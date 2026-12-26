@@ -9,48 +9,79 @@ use crate::sys;
 
 /// The child's end of a [`channel`](crate::channel), not yet given to a child.
 ///
-/// Dropping it disconnects the parent's ends.
+/// Dropping it disconnects the parent's sender and receiver. See
+/// [`share_with`](ChildEnd::share_with) for an example.
 #[derive(Debug)]
 #[must_use = "a ChildEnd does nothing until it is shared with a child"]
 pub struct ChildEnd(pub(crate) sys::ChildEnd);
 
 impl ChildEnd {
-    /// Arranges for the child that `command` spawns to receive this end, and returns the
-    /// [`Share`] to finish after the spawn.
+    /// Prepares `command` so that the child it starts receives this end.
+    ///
+    /// Returns a [`Share`]. Call [`Share::handles`] once the child is started.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::process::Command;
+    /// use tutti_ipc_channel::channel;
+    ///
+    /// let (sender, receiver, child_end) = channel(1024)?;
+    /// let mut command = Command::new("my-child");
+    /// let share = child_end.share_with(&mut command);
+    /// let child = command.spawn()?;
+    /// let handles = share.handles(&child)?; // send this to the child
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn share_with(self, command: &mut Command) -> Share {
         Share(self.0.share_with(command))
     }
 }
 
-/// An end on its way to a child: spawn the `Command`, then call [`handles`](Share::handles) once.
+/// An end on its way to a child: start the `Command`, then call [`handles`](Share::handles) once.
 ///
-/// - Unix: the child inherits two sockets at the numbers they have here.
-/// - Windows: nothing is inherited; `handles` duplicates two pipe handles into the child.
+/// The parent keeps its copy of the child's end until this is finished or dropped. Until then, the
+/// child's exit does not disconnect the channel. Start only one child with the `Command`.
 ///
-/// The parent keeps its copy of the child's end until this is finished or dropped, so until then
-/// the child's exit does not disconnect the channel. Spawn one child with the `Command`.
+/// # Platform-specific behavior
+///
+/// On Unix the child inherits two sockets at the numbers they have here. On Windows nothing is
+/// inherited: `handles` duplicates two pipe handles into the child.
 #[derive(Debug)]
 #[must_use = "a Share has no effect until `handles` is called after the spawn"]
 pub struct Share(sys::Share);
 
 impl Share {
-    /// Gives the spawned `child` its end and returns the [`Handles`] to send it (as a line on its
-    /// standard input, say) for [`open`](crate::open).
+    /// Gives the started `child` its end, and returns the [`Handles`] to send it.
+    ///
+    /// Send them as a line on its standard input, say. The child passes them to
+    /// [`open`](crate::open). See [`ChildEnd::share_with`] for an example.
     ///
     /// # Errors
     ///
-    /// [`ShareError::Io`] on Windows when the system refuses to duplicate a handle into the child,
-    /// for example because it has already exited.
+    /// Returns [`ShareError::Io`] on Windows if the system refuses to duplicate a handle into the
+    /// child, for example because the child has already exited.
     pub fn handles(self, child: &Child) -> Result<Handles, ShareError> {
         let (read, write) = self.0.handles(child)?;
         Ok(Handles { read, write })
     }
 }
 
-/// The numbers of the handles a child opens its end from, meaningful only in that child.
+/// The two handle numbers a child opens its end from.
 ///
-/// Displays as two decimal numbers separated by `:`, the one the child reads and then the one it
-/// writes; [`FromStr`] reads it back.
+/// They mean something only in that child. They are written as two decimal numbers separated by
+/// `:`, the one the child reads and then the one it writes, and [`str::parse`] reads them back.
+///
+/// # Examples
+///
+/// ```
+/// use tutti_ipc_channel::Handles;
+///
+/// let handles: Handles = "12:16".parse()?;
+/// assert_eq!(handles.to_string(), "12:16");
+/// assert!("12".parse::<Handles>().is_err());
+/// # Ok::<(), tutti_ipc_channel::ParseHandlesError>(())
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Handles {
     pub(crate) read: Handle,

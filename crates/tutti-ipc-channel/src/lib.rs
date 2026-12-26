@@ -1,40 +1,19 @@
-//! Ordered messages both ways between a parent process and a child it spawns.
+//! Messages between a program and a process it started, delivered in order.
 //!
-//! The parent makes a [`channel`], gets a [`HandleSender`] and a [`Receiver`], and gives the
-//! [`ChildEnd`] to the child it spawns; the child [`open`]s it and gets a [`Sender`] and a
-//! [`HandleReceiver`]. A message is a run of bytes; messages keep their boundaries and arrive in
-//! the order they were sent. From parent to child a message can carry up to [`MAX_HANDLES`]
-//! operating system handles (file descriptors on Unix).
+//! A *process* is a running program with memory of its own. A program may run a plugin that might
+//! crash in a second process, its *child*. The two then need to talk: "load this file", "here is
+//! your state". A *channel* carries such messages both ways, much as [`std::sync::mpsc`] does
+//! between threads. A message is a slice of bytes, which you encode as you like.
 //!
-//! `send` blocks until the message is written and `recv` until one message has arrived. There are
-//! no threads and no serialisation here. Each sender and receiver is [`Send`], so one thread can
-//! send while another receives. Neither direction waits for the other.
+//! Sending and receiving *block*: the thread waits until the message is through, however long that
+//! takes. Do not call them from an audio thread. For a request with a deadline, use
+//! `tutti-ipc-exchange`.
 //!
-//! It is a socket pair (Unix) or a named pipe (Windows) for each direction.
+//! # Examples
 //!
-//! The channel is not on the child's standard streams, so code in the child that prints or reads
-//! cannot touch it.
-//!
-//! - **The peer gone** is `Disconnected`, for `send` and for `recv`: the process exited or was
-//!   killed, or dropped its receiver (ends the peer's `send`) or its sender (ends the peer's
-//!   `recv`, after what was sent). No `SIGPIPE` is raised. The two directions of a process that
-//!   exits end one after the other, and a message sent just before may be taken and never read.
-//! - **Longest message.** Each receiver is made with the longest message it takes. A longer one is
-//!   refused by name ([`RecvError::TooLong`]) without a buffer for it: it is read away, its
-//!   handles closed, and the channel goes on with the next message.
-//! - **Part of a message** followed by end of file is [`RecvError::Truncated`], never a short
-//!   message.
-//! - **Inheritance.** Nothing the parent or the child starts later gets the channel, with two
-//!   limits on Unix: the child must [`open`] it before it starts anything (until then the
-//!   descriptor is an inheritable one), and macOS cannot make a socket pair close-on-exec in one
-//!   step, so a spawn in another thread of the parent at that moment can keep a copy.
-//!
-//! **The one rule.** A `recv` or `send` blocked on a child ends when the child exits. To end it
-//! while the child is alive (hung, or about to be killed), call
-//! [`ShutdownHandle::shutdown`]; do so after a kill too, because a process the child started
-//! before [`open`], or the macOS case above, can keep the child's end open.
-//!
-//! Supported: Linux, macOS 15 and later, and Windows.
+//! The parent makes a [`channel`], starts the child and sends it two *handle* numbers, the system's
+//! tokens for its end of the channel. The child [`open`]s them. This needs two processes, so the
+//! example is not run:
 //!
 //! ```no_run
 //! use std::io::Write;
@@ -42,7 +21,7 @@
 //! use tutti_ipc_channel::{Handles, channel, open};
 //!
 //! // The parent:
-//! let (mut sender, mut receiver, child_end) = channel(1 << 20)?;
+//! let (mut sender, mut receiver, child_end) = channel(1 << 20)?; // messages up to 1 MiB
 //! let mut command = Command::new("my-child");
 //! command.stdin(Stdio::piped());
 //! let share = child_end.share_with(&mut command);
@@ -61,6 +40,60 @@
 //! sender.send(&message)?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! # The ends
+//!
+//! | Process | Sends with | Receives with |
+//! |---|---|---|
+//! | parent | [`HandleSender`] | [`Receiver`] |
+//! | child | [`Sender`] | [`HandleReceiver`] |
+//!
+//! A message from the parent can carry up to [`MAX_HANDLES`] open handles, such as files or
+//! [shared memory](tutti_ipc_shm). Each sender and receiver is [`Send`], so one thread can send
+//! while another receives. Neither direction waits for the other.
+//!
+//! The channel does not use the child's standard streams. So code in the child that prints or reads
+//! cannot disturb it.
+//!
+//! # What you can rely on
+//!
+//! * Messages keep their boundaries and arrive in the order they were sent.
+//! * If the other process exits, is killed, or drops its end, calls return `Disconnected` instead
+//!   of waiting. No `SIGPIPE` is raised. Dropping a receiver ends the peer's `send`. Dropping a
+//!   sender ends the peer's `recv`, after it has received what was sent.
+//! * The two directions of an exiting process end one after the other. A message sent just before
+//!   may be accepted and never read.
+//! * Each receiver has a longest message. A longer one is refused with [`RecvError::TooLong`],
+//!   without a buffer for it: it is read away, its handles are closed, and the next message can be
+//!   received.
+//! * Part of a message followed by the end of the channel is [`RecvError::Truncated`], never a
+//!   short message.
+//!
+//! # A hung child
+//!
+//! A `send` or `recv` that waits for a child ends when the child exits. To end it while the child
+//! is alive, call [`ShutdownHandle::shutdown`] from another thread. Do so after killing the child
+//! too: a process the child started before [`open`] can keep its end open, and so can the macOS
+//! case below.
+//!
+//! # Inheritance
+//!
+//! Nothing that the parent or the child starts later gets the channel, with two limits on Unix:
+//!
+//! * the child must [`open`] it before it starts anything, because until then its handles are
+//!   inheritable;
+//! * macOS cannot make a socket pair close-on-exec in one step, so a process that another thread of
+//!   the parent starts at that moment can keep a copy.
+//!
+//! # Platform-specific behavior
+//!
+//! Linux, macOS 15 and later, and Windows. There are no background threads.
+//!
+//! * Linux and macOS: a Unix domain socket pair (`socketpair`) for each direction. Handles are file
+//!   descriptors, sent with `sendmsg` as `SCM_RIGHTS`. Linux passes `MSG_NOSIGNAL`; macOS sets
+//!   `SO_NOSIGPIPE`.
+//! * Windows: a named pipe (`CreateNamedPipeW`) for each direction, with overlapped `ReadFile` and
+//!   `WriteFile`. Handles are duplicated into the child (`DuplicateHandle`).
 
 #![deny(unsafe_code)]
 
@@ -75,3 +108,7 @@ pub use ends::{
 pub use error::{ParseHandlesError, RecvError, SendError};
 pub use share::{ChildEnd, Handles, Share};
 pub use tutti_ipc_shm::{OwnedHandle, ShareError};
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
